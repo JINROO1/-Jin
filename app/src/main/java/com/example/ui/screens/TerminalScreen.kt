@@ -1,0 +1,691 @@
+package com.example.ui.screens
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.focus.onFocusEvent
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.engine.PI_COMMANDS
+import com.example.engine.PermDecision
+import com.example.engine.PiMode
+import com.example.engine.PiUiState
+import com.example.engine.TermEntry
+import com.example.ui.components.BrailleSpinner
+import com.example.ui.components.CompactNoteView
+import com.example.ui.components.CostCardView
+import com.example.ui.components.CrtScreenOverlay
+import com.example.ui.components.HelpCardView
+import com.example.ui.components.PermissionCard
+import com.example.ui.components.PiBannerView
+import com.example.ui.components.RichMarkdownBlock
+import com.example.ui.components.ToolBlockCard
+import com.example.ui.components.rememberCrtFlickerAlpha
+import com.example.ui.theme.JetBrainsMonoFamily
+import com.example.ui.theme.PiTheme
+import kotlinx.coroutines.launch
+
+@Composable
+fun TerminalScreen(
+    state: PiUiState,
+    onPromptChange: (String) -> Unit,
+    onSubmit: (String?) -> Unit,
+    onInterrupt: () -> Unit,
+    onClear: () -> Unit,
+    onToggleTool: (String) -> Unit,
+    onPermissionDecision: (String, PermDecision) -> Unit,
+    onCopy: (String, String) -> Unit,
+    onToggleMode: () -> Unit,
+    onCycleModel: () -> Unit,
+    onOpenPalette: () -> Unit,
+    onOpenConsole: () -> Unit,
+    onHistoryUp: () -> Unit,
+    onHistoryDown: () -> Unit,
+    showConsoleButton: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val palette = PiTheme.palette
+    val fx = PiTheme.fx
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val flickerAlpha = rememberCrtFlickerAlpha()
+    val inputBringIntoView = remember { BringIntoViewRequester() }
+    val density = LocalDensity.current
+    val imeVisible = WindowInsets.ime.getBottom(density) > 0
+
+    val isNearBottom by remember {
+        derivedStateOf {
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            lastVisible >= (state.entries.size - 2).coerceAtLeast(0)
+        }
+    }
+
+    LaunchedEffect(state.entries.size) {
+        if (state.entries.isNotEmpty() && isNearBottom) {
+            listState.animateScrollToItem(state.entries.lastIndex)
+        }
+    }
+
+    LaunchedEffect(imeVisible) {
+        if (imeVisible) {
+            runCatching { inputBringIntoView.bringIntoView() }
+            if (state.entries.isNotEmpty()) {
+                listState.animateScrollToItem(state.entries.lastIndex)
+            }
+        }
+    }
+
+    val autocompleteCommands = remember(state.promptText) {
+        val raw = state.promptText
+        if (raw.startsWith("/") && !raw.contains(" ")) {
+            PI_COMMANDS.filter { it.cmd.startsWith(raw.lowercase()) }
+        } else emptyList()
+    }
+
+    val bloomElevation = (fx.bloom * 24f).dp
+    val curve = fx.curvatureDp.dp
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .shadow(
+                elevation = bloomElevation,
+                shape = RoundedCornerShape(18.dp),
+                ambientColor = palette.pri,
+                spotColor = palette.pri
+            )
+            .clip(RoundedCornerShape(18.dp))
+            .background(
+                Brush.verticalGradient(listOf(palette.surface, palette.bg1))
+            )
+            .border(
+                width = 1.dp,
+                color = palette.pri.copy(alpha = 0.28f),
+                shape = RoundedCornerShape(18.dp)
+            )
+    ) {
+        // Barra de título de terminal
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(palette.overlay.copy(alpha = 0.65f))
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Box(Modifier.size(10.dp).clip(CircleShape).background(palette.accents.red))
+                Box(Modifier.size(10.dp).clip(CircleShape).background(palette.accents.amber))
+                Box(Modifier.size(10.dp).clip(CircleShape).background(palette.accents.green))
+            }
+            Text(
+                text = "pi — ~/browknow/core · ${state.backend.key}",
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 11.5.sp,
+                color = palette.dim,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).padding(horizontal = 4.dp)
+            )
+            TerminalHeaderChip(label = "＋", tag = "btn_new_session", onClick = onClear)
+            if (showConsoleButton) {
+                IconButton(
+                    onClick = onOpenConsole,
+                    modifier = Modifier.testTag("btn_open_console")
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Tune,
+                        contentDescription = "Consola de diseño",
+                        tint = palette.pri,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+            TerminalHeaderChip(label = "⌃K", tag = "btn_open_palette", onClick = onOpenPalette)
+        }
+        HorizontalDivider(color = palette.border)
+
+        // Pantalla CRT
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(6.dp)
+                .clip(RoundedCornerShape(curve))
+                .background(palette.bg1)
+                .border(1.dp, palette.border.copy(alpha = 0.7f), RoundedCornerShape(curve))
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .alpha(flickerAlpha)
+            ) {
+                // Lista de mensajes
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(state.entries, key = { it.id }) { entry ->
+                            when (entry) {
+                                is TermEntry.Banner -> PiBannerView(entry)
+                                is TermEntry.UserMsg -> UserMessageRow(entry)
+                                is TermEntry.AgentMsg -> AgentMessageRow(entry)
+                                is TermEntry.SysMsg -> SysMessageRow(entry)
+                                is TermEntry.ThinkLine -> ThinkLineRow(entry)
+                                is TermEntry.ToolBlock -> ToolBlockCard(
+                                    entry = entry,
+                                    onToggle = { onToggleTool(entry.id) },
+                                    onCopy = { payload -> onCopy("contenido", payload) }
+                                )
+                                is TermEntry.PermissionPrompt -> PermissionCard(
+                                    entry = entry,
+                                    onDecision = { d -> onPermissionDecision(entry.id, d) }
+                                )
+                                is TermEntry.HelpCard -> HelpCardView(entry)
+                                is TermEntry.CostCard -> CostCardView(entry)
+                                is TermEntry.CompactNote -> CompactNoteView(entry)
+                            }
+                        }
+                    }
+
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = !isNearBottom && state.entries.size > 3,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(99.dp))
+                                .background(palette.pri)
+                                .clickable {
+                                    scope.launch {
+                                        listState.animateScrollToItem((state.entries.size - 1).coerceAtLeast(0))
+                                    }
+                                }
+                                .padding(horizontal = 14.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = "↓ mensajes nuevos",
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.bg0
+                            )
+                        }
+                    }
+                }
+
+                // Chips rápidos (compactados o plegados cuando el teclado ocupa pantalla)
+                AnimatedVisibility(visible = !imeVisible) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        val quickPrompts = listOf(
+                            "explica el diff",
+                            "ejecuta los tests",
+                            "añade modo chroot",
+                            "/env",
+                            "/sh uname -a",
+                            "/theme ámbar"
+                        )
+                        quickPrompts.forEach { q ->
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(99.dp))
+                                    .background(palette.surface.copy(alpha = 0.85f))
+                                    .border(1.dp, palette.border, RoundedCornerShape(99.dp))
+                                    .clickable { onSubmit(q) }
+                                    .padding(horizontal = 12.dp, vertical = 7.dp)
+                            ) {
+                                Text(
+                                    text = q,
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 11.sp,
+                                    color = palette.dim
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Popup de autocompletado de comandos slash
+                AnimatedVisibility(visible = autocompleteCommands.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(palette.overlay)
+                            .border(1.dp, palette.pri.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                            .heightIn(max = if (imeVisible) 132.dp else 176.dp)
+                    ) {
+                        autocompleteCommands.take(if (imeVisible) 3 else 5).forEach { cmd ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .minimumInteractiveComponentSize()
+                                    .clickable {
+                                        if (cmd.takesArgs) onPromptChange("${cmd.cmd} ")
+                                        else onSubmit(cmd.cmd)
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = cmd.cmd,
+                                    color = palette.accents.amber,
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.width(84.dp)
+                                )
+                                Text(
+                                    text = cmd.description,
+                                    color = palette.dim,
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Zona de entrada (siempre visible por encima del teclado)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .bringIntoViewRequester(inputBringIntoView)
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(palette.surface.copy(alpha = 0.78f))
+                        .border(1.dp, palette.pri.copy(alpha = 0.36f), RoundedCornerShape(11.dp))
+                        .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "❯",
+                        color = palette.pri,
+                        fontFamily = JetBrainsMonoFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp
+                    )
+                    BasicTextField(
+                        value = state.promptText,
+                        onValueChange = onPromptChange,
+                        maxLines = 3,
+                        textStyle = TextStyle(
+                            color = palette.priBright,
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = fx.fontSizeSp.sp
+                        ),
+                        cursorBrush = SolidColor(palette.pri),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                        keyboardActions = KeyboardActions(onSend = { onSubmit(null) }),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("terminal_prompt_input")
+                            .onFocusEvent { ev ->
+                                if (ev.isFocused) {
+                                    scope.launch { inputBringIntoView.bringIntoView() }
+                                }
+                            }
+                            .onPreviewKeyEvent { ev ->
+                                if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                                when {
+                                    ev.key == Key.Enter && !ev.isShiftPressed -> {
+                                        onSubmit(null); true
+                                    }
+                                    ev.key == Key.DirectionUp && state.promptText.isEmpty() -> {
+                                        onHistoryUp(); true
+                                    }
+                                    ev.key == Key.DirectionDown -> {
+                                        onHistoryDown(); true
+                                    }
+                                    else -> false
+                                }
+                            },
+                        decorationBox = { inner ->
+                            if (state.promptText.isEmpty()) {
+                                Text(
+                                    text = if (state.busy) {
+                                        "pi está trabajando… (esc para interrumpir)"
+                                    } else {
+                                        "pídele algo a pi… ( / para comandos )"
+                                    },
+                                    color = palette.faint,
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            inner()
+                        }
+                    )
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .size(38.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(
+                                if (state.busy) palette.accents.red
+                                else palette.pri
+                            )
+                            .clickable {
+                                if (state.busy) onInterrupt() else onSubmit(null)
+                            }
+                            .testTag("terminal_send_button"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (state.busy) "■" else "↵",
+                            fontFamily = JetBrainsMonoFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp,
+                            color = palette.bg0
+                        )
+                    }
+                }
+
+                // Barra de estado
+                HorizontalDivider(color = palette.border)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.overlay.copy(alpha = 0.62f))
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    val isBuild = state.mode == PiMode.BUILD
+                    val modeColor = if (isBuild) palette.accents.green else palette.accents.amber
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(modeColor.copy(alpha = 0.12f))
+                            .border(1.dp, modeColor.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                            .clickable(onClick = onToggleMode)
+                            .testTag("status_mode_pill")
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = "● ${state.mode.label}",
+                            fontFamily = JetBrainsMonoFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.5.sp,
+                            color = modeColor
+                        )
+                    }
+                    Text(
+                        text = state.activeModel,
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 10.5.sp,
+                        color = palette.dim,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clickable(onClick = onCycleModel)
+                            .padding(vertical = 4.dp)
+                    )
+                    Text(
+                        text = "main*",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 10.5.sp,
+                        color = palette.accents.violet
+                    )
+                    if (state.busy) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier.clickable(onClick = onInterrupt)
+                        ) {
+                            BrailleSpinner(color = palette.accents.amber, fontSizeSp = 11f)
+                            Text("generando · esc", color = palette.accents.amber, fontFamily = JetBrainsMonoFamily, fontSize = 10.sp)
+                        }
+                    }
+                    // Barra de contexto
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Text("ctx", color = palette.faint, fontFamily = JetBrainsMonoFamily, fontSize = 10.sp)
+                        Box(
+                            modifier = Modifier
+                                .width(54.dp)
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(palette.border)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxHeight()
+                                    .fillMaxWidth(state.contextPercent / 100f)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(
+                                        Brush.horizontalGradient(
+                                            listOf(palette.pri, palette.accents.amber, palette.accents.red)
+                                        )
+                                    )
+                            )
+                        }
+                        Text("${state.contextPercent}%", color = palette.dim, fontFamily = JetBrainsMonoFamily, fontSize = 10.sp)
+                    }
+                    Text(
+                        text = "↑${"%.1f".format(state.tokIn / 1000.0)}k ↓${"%.1f".format(state.tokOut / 1000.0)}k",
+                        color = palette.dim,
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 10.sp
+                    )
+                    Text(
+                        text = "$${"%.3f".format(state.costUsd)}",
+                        color = palette.dim,
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 10.sp
+                    )
+                    val mins = state.elapsedSecs / 60
+                    val secs = state.elapsedSecs % 60
+                    Text(
+                        text = String.format("%02d:%02d", mins, secs),
+                        color = palette.faint,
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 10.sp
+                    )
+                }
+            }
+
+            // Capa CRT superpuesta (scanlines + banda + viñeta)
+            CrtScreenOverlay(modifier = Modifier.fillMaxSize())
+        }
+    }
+}
+
+@Composable
+private fun TerminalHeaderChip(label: String, tag: String, onClick: () -> Unit) {
+    val palette = PiTheme.palette
+    Box(
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(7.dp))
+            .background(palette.bg1)
+            .border(1.dp, palette.border, RoundedCornerShape(7.dp))
+            .clickable(onClick = onClick)
+            .testTag(tag)
+            .padding(horizontal = 9.dp, vertical = 5.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            fontFamily = JetBrainsMonoFamily,
+            fontSize = 11.sp,
+            color = palette.dim
+        )
+    }
+}
+
+@Composable
+private fun UserMessageRow(entry: TermEntry.UserMsg) {
+    val palette = PiTheme.palette
+    val fx = PiTheme.fx
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text("❯", color = palette.accents.amber, fontFamily = JetBrainsMonoFamily, fontWeight = FontWeight.Bold)
+        Text(
+            text = entry.text,
+            color = palette.priBright,
+            fontFamily = JetBrainsMonoFamily,
+            fontWeight = FontWeight.Medium,
+            fontSize = fx.fontSizeSp.sp,
+            lineHeight = (fx.fontSizeSp * fx.lineHeight).sp,
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            text = entry.time,
+            color = palette.faint,
+            fontFamily = JetBrainsMonoFamily,
+            fontSize = 10.sp
+        )
+    }
+}
+
+@Composable
+private fun AgentMessageRow(entry: TermEntry.AgentMsg) {
+    val palette = PiTheme.palette
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text("π", color = palette.pri, fontFamily = JetBrainsMonoFamily, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            RichMarkdownBlock(markdown = entry.markdown, isStreaming = entry.isStreaming)
+            if (!entry.meta.isNullOrBlank()) {
+                Text(
+                    text = entry.meta,
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 10.sp,
+                    color = palette.faint,
+                    modifier = Modifier.padding(top = 3.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SysMessageRow(entry: TermEntry.SysMsg) {
+    val palette = PiTheme.palette
+    val color = if (entry.isError) palette.accents.red else palette.accents.cyan
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(if (entry.isError) "✖" else "ℹ", color = color, fontFamily = JetBrainsMonoFamily, fontWeight = FontWeight.Bold)
+        Text(
+            text = entry.text,
+            color = color,
+            fontFamily = JetBrainsMonoFamily,
+            fontSize = 12.sp,
+            modifier = Modifier.weight(1f)
+        )
+    }
+}
+
+@Composable
+private fun ThinkLineRow(entry: TermEntry.ThinkLine) {
+    val palette = PiTheme.palette
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (entry.done) {
+            Text("✔", color = palette.accents.green, fontFamily = JetBrainsMonoFamily, fontWeight = FontWeight.Bold)
+        } else {
+            BrailleSpinner(color = palette.accents.amber, fontSizeSp = 12f)
+        }
+        Text(
+            text = entry.label,
+            color = palette.dim,
+            fontFamily = JetBrainsMonoFamily,
+            fontSize = 12.sp
+        )
+    }
+}

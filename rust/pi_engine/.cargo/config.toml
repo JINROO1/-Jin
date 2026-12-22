@@ -1,0 +1,14 @@
+[target.aarch64-linux-android]
+# Android 15 (API 35+) exige alineación de página ELF de 16KB para lib*.so
+rustflags = [
+    "-C", "link-arg=-Wl,-z,max-page-size=16384",
+    "-C", "link-arg=-Wl,-z,common-page-size=16384",
+    "-C", "target-feature=+neon",
+]
+
+[target.x86_64-linux-android]
+# Alineación de 16KB también para emuladores Android 15 x86_64
+rustflags = [
+    "-C", "link-arg=-Wl,-z,max-page-size=16384",
+    "-C", "link-arg=-Wl,-z,common-page-size=16384",
+]

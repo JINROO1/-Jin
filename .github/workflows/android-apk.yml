@@ -1,0 +1,159 @@
+name: Build Pi Terminal APK (Android 15 ARM64 + x86_64)
+
+on:
+  push:
+    branches: ["main", "master"]
+  pull_request:
+    branches: ["main", "master"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ANDROID_API_LEVEL: "35"
+  ANDROID_NDK_VERSION: "27.2.12479018"
+
+jobs:
+  build-apk:
+    name: Build native libs (.so 16KB) & APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK & NDK r27c
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018"
+
+      - name: Install Rust stable + Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Cache Rust build & Gradle caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            rust/pi_engine/target
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-pi-terminal-${{ hashFiles('rust/pi_engine/Cargo.toml', 'gradle/libs.versions.toml', 'app/build.gradle.kts') }}
+          restore-keys: |
+            ${{ runner.os }}-pi-terminal-
+
+      - name: Compile libpi_engine.so (Rust JNI, 16KB aligned)
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/${{ env.ANDROID_NDK_VERSION }}
+        run: |
+          chmod +x rust/pi_engine/build_arm64.sh
+          ./rust/pi_engine/build_arm64.sh
+
+      - name: Compile libproot.so + libproot_loader.so (static talloc, 16KB aligned)
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/${{ env.ANDROID_NDK_VERSION }}
+        run: |
+          python3 rust/proot_build/build_proot.py
+
+      - name: Verify ELF 16KB alignment and W^X libraries
+        run: |
+          READELF="${ANDROID_SDK_ROOT}/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          for abi in arm64-v8a x86_64; do
+            for lib in libpi_engine.so libproot.so libproot_loader.so; do
+              path="app/src/main/jniLibs/${abi}/${lib}"
+              test -f "${path}"
+              echo "=== ${path} ==="
+              "${READELF}" -lW "${path}" | grep -E "LOAD|Align"
+              bad="$("${READELF}" -lW "${path}" | awk '/LOAD/{print $NF}' | grep -vE '^(0x4000|0x10000|0x40000)$' || true)"
+              if [[ -n "${bad}" ]]; then
+                echo "ERROR: ${path} tiene alineación menor a 16KB: ${bad}"
+                exit 1
+              fi
+            done
+          done
+
+      - name: Ensure debug.keystore exists for CI debug signing
+        run: |
+          if [[ ! -f debug.keystore ]]; then
+            keytool -genkeypair \
+              -keystore debug.keystore \
+              -storepass android \
+              -keypass android \
+              -alias androiddebugkey \
+              -dname "CN=Android Debug,O=Android,C=US" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000
+          fi
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Debug APK
+        run: |
+          chmod +x gradlew || true
+          ./gradlew :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Verify native .so libraries are packaged in APK
+        run: |
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -f "${APK}"
+          echo "=== Librerías nativas dentro del APK ==="
+          unzip -l "${APK}" | grep "lib/"
+          for abi in arm64-v8a x86_64; do
+            for lib in libpi_engine.so libproot.so libproot_loader.so; do
+              unzip -l "${APK}" | grep -q "lib/${abi}/${lib}" || {
+                echo "ERROR: Falta lib/${abi}/${lib} dentro del APK"
+                exit 1
+              }
+            done
+          done
+          echo "OK: Todas las librerías .so (16KB) están empaquetadas en el APK."
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PiTerminal-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Check optional release signing secrets
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          if [[ -n "${RELEASE_KEYSTORE_BASE64}" ]]; then
+            echo "HAS_RELEASE_KEYSTORE=true" >> "${GITHUB_ENV}"
+          else
+            echo "HAS_RELEASE_KEYSTORE=false" >> "${GITHUB_ENV}"
+          fi
+
+      - name: Build Signed Release APK (optional if secrets exist)
+        if: env.HAS_RELEASE_KEYSTORE == 'true'
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/ci-release-key.jks
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          echo "${RELEASE_KEYSTORE_BASE64}" | base64 -d > "${KEYSTORE_PATH}"
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace
+          rm -f "${KEYSTORE_PATH}"
+
+      - name: Upload Release APK artifact (optional)
+        if: env.HAS_RELEASE_KEYSTORE == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: PiTerminal-release-apk
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: warn
+          retention-days: 30

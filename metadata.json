@@ -1,0 +1,6 @@
+{
+  "name": "Pi Terminal",
+  "description": "Terminal interactiva fósforo para el agente CLI pi con motor Rust/JNI, selector proot/chroot y soporte Android 15 ARM64",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

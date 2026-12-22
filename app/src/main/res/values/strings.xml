@@ -1,0 +1,22 @@
+<resources>
+    <string name="app_name">Pi Terminal</string>
+    <string name="app_subtitle">referencia de rediseño</string>
+    <string name="hero_eyebrow">referencia viva · agente cli pi</string>
+    <string name="hero_title">Fósforo para pi.</string>
+    <string name="hero_desc">Una terminal que da gusto habitar: color con significado, feedback en cada tecla, diffs que se leen solos y controles que se aplican en vivo.</string>
+    <string name="tab_terminal">terminal</string>
+    <string name="tab_entorno">entorno</string>
+    <string name="tab_tokens">tokens</string>
+    <string name="tab_componentes">componentes</string>
+    <string name="tab_atajos">atajos</string>
+    <string name="nav_export">exportar</string>
+    <string name="sound_on">sonido</string>
+    <string name="sound_off">silencio</string>
+    <string name="palette_btn">⌃K paleta</string>
+    <string name="console_title">consola de diseño</string>
+    <string name="console_sub">todo se aplica en vivo — esto es la spec</string>
+    <string name="prompt_placeholder">pídele algo a pi… ( / para comandos )</string>
+    <string name="prompt_busy_placeholder">pi está trabajando… (esc para interrumpir)</string>
+    <string name="palette_placeholder">escribe un comando o acción…</string>
+    <string name="new_messages_pill">↓ mensajes nuevos</string>
+</resources>

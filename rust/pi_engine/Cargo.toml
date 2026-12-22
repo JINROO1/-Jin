@@ -1,0 +1,20 @@
+[package]
+name = "pi_engine"
+version = "0.9.4"
+edition = "2021"
+description = "Motor nativo en Rust para pi CLI con lanzador proot/chroot optimizado para Android 15 ARM64"
+
+[lib]
+name = "pi_engine"
+crate-type = ["cdylib", "rlib"]
+
+# Cero dependencias externas ni proc-macros: compila en cualquier entorno con
+# rustc + Android NDK clang (sin requerir gcc/cc del host ni acceso a crates.io).
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

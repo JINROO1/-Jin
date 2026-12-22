@@ -1,0 +1,448 @@
+package com.example
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.engine.PiTab
+import com.example.ui.PiViewModel
+import com.example.ui.components.AmbientAuroraAndParticles
+import com.example.ui.components.CommandPaletteOverlay
+import com.example.ui.components.DesignConsolePanel
+import com.example.ui.components.ToastHostOverlay
+import com.example.ui.screens.ComponentsScreen
+import com.example.ui.screens.LinuxEnvScreen
+import com.example.ui.screens.ShortcutsScreen
+import com.example.ui.screens.TerminalScreen
+import com.example.ui.screens.TokensScreen
+import com.example.ui.theme.JetBrainsMonoFamily
+import com.example.ui.theme.PiPhosphorTheme
+import com.example.ui.theme.PiTheme
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
+        super.onCreate(savedInstanceState)
+        setContent {
+            val vm: PiViewModel = viewModel()
+            val state by vm.state.collectAsStateWithLifecycle()
+
+            PiPhosphorTheme(themeId = state.themeId, fx = state.fx) {
+                PiTerminalAppShell(vm = vm, state = state)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PiTerminalAppShell(
+    vm: PiViewModel,
+    state: com.example.engine.PiUiState
+) {
+    val palette = PiTheme.palette
+
+    BackHandler(enabled = state.paletteOpen || state.consoleSheetOpen || state.activeTab != PiTab.TERMINAL) {
+        when {
+            state.paletteOpen -> vm.setPaletteOpen(false)
+            state.consoleSheetOpen -> vm.setConsoleSheetOpen(false)
+            else -> vm.selectTab(PiTab.TERMINAL)
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(palette.bg0)
+            .onPreviewKeyEvent { ev ->
+                if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                val mod = ev.isCtrlPressed || ev.isMetaPressed
+                when {
+                    mod && ev.key == Key.K -> {
+                        vm.setPaletteOpen(!state.paletteOpen); true
+                    }
+                    mod && ev.key == Key.L -> {
+                        vm.clearSession(); true
+                    }
+                    ev.key == Key.Escape -> {
+                        when {
+                            state.paletteOpen -> { vm.setPaletteOpen(false); true }
+                            state.consoleSheetOpen -> { vm.setConsoleSheetOpen(false); true }
+                            state.busy -> { vm.interrupt(); true }
+                            else -> false
+                        }
+                    }
+                    vm.hasPendingPermission() && ev.key == Key.Y -> {
+                        vm.resolvePendingPermissionFromKey(allow = true)
+                    }
+                    vm.hasPendingPermission() && ev.key == Key.N -> {
+                        vm.resolvePendingPermissionFromKey(allow = false)
+                    }
+                    else -> false
+                }
+            }
+    ) {
+        // Fondo vivo con auroras + partículas de fósforo
+        AmbientAuroraAndParticles(modifier = Modifier.fillMaxSize())
+
+        // Contenido principal respetando edge-to-edge (barras, cutouts) y teclado sin double-padding
+        val density = LocalDensity.current
+        val imeVisible = WindowInsets.ime.getBottom(density) > 0
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(
+                    WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                )
+                .windowInsetsPadding(
+                    WindowInsets.navigationBars.union(WindowInsets.ime).only(WindowInsetsSides.Bottom)
+                )
+        ) {
+            // Navegación superior fiel al HTML (compacta cuando el teclado está abierto)
+            TopGlassNav(
+                soundOn = state.fx.sound,
+                compact = imeVisible,
+                onLogoClick = { vm.selectTab(PiTab.TERMINAL) },
+                onToggleSound = vm::toggleSound,
+                onExport = vm::exportThemeJson
+            )
+
+            // Barra de pestañas
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(palette.bg0.copy(alpha = 0.72f))
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                PiTab.entries.forEach { tab ->
+                    val active = state.activeTab == tab
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { vm.selectTab(tab) }
+                            .testTag("nav_tab_${tab.key}")
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            text = tab.label,
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 12.sp,
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                            color = if (active) palette.pri else palette.dim
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Box(
+                            modifier = Modifier
+                                .height(2.dp)
+                                .width(if (active) 28.dp else 0.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(palette.pri)
+                        )
+                    }
+                }
+            }
+            HorizontalDivider(color = palette.pri.copy(alpha = 0.14f))
+
+            // Cuerpo adaptable (móvil vs tablet/Expanded)
+            BoxWithConstraints(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) {
+                val isWide = maxWidth >= 860.dp
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = if (isWide) 16.dp else 8.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                        when (state.activeTab) {
+                            PiTab.TERMINAL -> TerminalScreen(
+                                state = state,
+                                onPromptChange = vm::setPromptText,
+                                onSubmit = vm::submit,
+                                onInterrupt = vm::interrupt,
+                                onClear = vm::clearSession,
+                                onToggleTool = vm::toggleToolOpen,
+                                onPermissionDecision = vm::resolvePermission,
+                                onCopy = vm::copyToClipboard,
+                                onToggleMode = vm::toggleMode,
+                                onCycleModel = vm::cycleModel,
+                                onOpenPalette = { vm.setPaletteOpen(true) },
+                                onOpenConsole = { vm.setConsoleSheetOpen(true) },
+                                onHistoryUp = vm::historyUp,
+                                onHistoryDown = vm::historyDown,
+                                showConsoleButton = !isWide
+                            )
+                            PiTab.ENTORNO -> LinuxEnvScreen(
+                                state = state,
+                                onSelectBackend = vm::selectBackend,
+                                onSelectDistro = vm::selectDistro,
+                                onToggleBind = vm::toggleBind,
+                                onToggleLink2Symlink = vm::toggleLink2Symlink,
+                                onToggleKillOnExit = vm::toggleKillOnExit,
+                                onRefresh = vm::refreshDiagnostics,
+                                onTestInTerminal = vm::testLaunchPlanInTerminal,
+                                onInstallAlpine = vm::installAlpineRootfs,
+                                onInstallFromUri = vm::installRootfsFromUri,
+                                onSelfCheckProot = vm::runProotSelfCheck,
+                                onCopy = vm::copyToClipboard
+                            )
+                            PiTab.TOKENS -> TokensScreen(onCopyHex = vm::copyToClipboard)
+                            PiTab.COMPONENTES -> ComponentsScreen(
+                                state = state,
+                                onToggleMode = vm::toggleMode,
+                                onToggleTask = vm::toggleDemoTask,
+                                onToast = { msg, ic -> vm.showToast(msg, ic) },
+                                onCopy = vm::copyToClipboard
+                            )
+                            PiTab.ATAJOS -> ShortcutsScreen()
+                        }
+                    }
+
+                    if (isWide) {
+                        DesignConsolePanel(
+                            themeId = state.themeId,
+                            fx = state.fx,
+                            onSelectTheme = vm::applyTheme,
+                            onUpdateFx = vm::updateFx,
+                            onToggleSound = vm::toggleSound,
+                            onReset = vm::resetDesign,
+                            onRandomize = vm::randomizeDesign,
+                            onExportJson = vm::exportThemeJson,
+                            onCopyCss = vm::copyCssVars,
+                            modifier = Modifier.width(320.dp).fillMaxHeight()
+                        )
+                    }
+                }
+            }
+        }
+
+        // BottomSheet de Consola de Diseño en pantallas compactas
+        if (state.consoleSheetOpen) {
+            val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            ModalBottomSheet(
+                onDismissRequest = { vm.setConsoleSheetOpen(false) },
+                sheetState = sheetState,
+                containerColor = palette.surface,
+                contentColor = palette.text
+            ) {
+                DesignConsolePanel(
+                    themeId = state.themeId,
+                    fx = state.fx,
+                    onSelectTheme = vm::applyTheme,
+                    onUpdateFx = vm::updateFx,
+                    onToggleSound = vm::toggleSound,
+                    onReset = vm::resetDesign,
+                    onRandomize = vm::randomizeDesign,
+                    onExportJson = vm::exportThemeJson,
+                    onCopyCss = vm::copyCssVars,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .windowInsetsPadding(
+                            WindowInsets.navigationBars.union(WindowInsets.ime).only(WindowInsetsSides.Bottom)
+                        )
+                        .padding(horizontal = 12.dp, vertical = 4.dp)
+                )
+            }
+        }
+
+        // Paleta de comandos ⌃K
+        CommandPaletteOverlay(
+            open = state.paletteOpen,
+            actions = vm.buildPaletteActions(),
+            onDismiss = { vm.setPaletteOpen(false) }
+        )
+
+        // Toasts flotantes (por encima de botones de navegación y teclado)
+        ToastHostOverlay(
+            toasts = state.toasts,
+            onDismiss = vm::dismissToast,
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .windowInsetsPadding(
+                    WindowInsets.navigationBars.union(WindowInsets.ime).only(WindowInsetsSides.Bottom)
+                )
+                .padding(bottom = 52.dp)
+        )
+    }
+}
+
+@Composable
+private fun TopGlassNav(
+    soundOn: Boolean,
+    compact: Boolean,
+    onLogoClick: () -> Unit,
+    onToggleSound: () -> Unit,
+    onExport: () -> Unit
+) {
+    val palette = PiTheme.palette
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.bg0.copy(alpha = 0.80f))
+            .padding(horizontal = 14.dp, vertical = if (compact) 4.dp else 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        // Logo π
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(9.dp),
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .clickable(onClick = onLogoClick)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(if (compact) 28.dp else 34.dp)
+                    .shadow(12.dp, RoundedCornerShape(9.dp), ambientColor = palette.pri, spotColor = palette.pri)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(Brush.linearGradient(listOf(palette.priBright, palette.pri))),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "π",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = if (compact) 16.sp else 20.sp,
+                    color = palette.bg0
+                )
+            }
+            Column {
+                Text(
+                    text = "pi/ui",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = if (compact) 13.sp else 14.sp,
+                    color = palette.text
+                )
+                if (!compact) {
+                    Text(
+                        text = "fósforo · android 15",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 9.sp,
+                        letterSpacing = 1.2.sp,
+                        color = palette.dim
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.weight(1f))
+
+        // Botón sonido
+        Row(
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(9.dp))
+                .background(palette.surface)
+                .border(1.dp, if (soundOn) palette.priDim else palette.border, RoundedCornerShape(9.dp))
+                .clickable(onClick = onToggleSound)
+                .testTag("nav_sound_button")
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(if (soundOn) palette.pri else palette.faint)
+            )
+            Text(
+                text = if (soundOn) "sonido" else "silencio",
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 11.sp,
+                color = if (soundOn) palette.pri else palette.dim
+            )
+        }
+
+        // Botón exportar tema
+        Box(
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(9.dp))
+                .background(Brush.linearGradient(listOf(palette.priBright, palette.pri)))
+                .clickable(onClick = onExport)
+                .testTag("nav_export_button")
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = "↓ exportar",
+                fontFamily = JetBrainsMonoFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 11.5.sp,
+                color = palette.bg0
+            )
+        }
+    }
+}
