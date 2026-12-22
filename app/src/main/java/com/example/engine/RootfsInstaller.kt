@@ -3,8 +3,10 @@ package com.example.engine
 import android.content.Context
 import android.net.Uri
 import android.system.Os
+import com.github.luben.zstd.ZstdInputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.tukaani.xz.XZInputStream
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -41,25 +43,60 @@ object RootfsInstaller {
         return arch to "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/$arch/$fileName"
     }
 
+    fun ubuntuBaseUrlForAbi(primaryAbi: String): Pair<String, String> {
+        val arch = when {
+            primaryAbi.contains("arm64") || primaryAbi.contains("aarch64") -> "arm64"
+            primaryAbi.contains("x86_64") -> "amd64"
+            else -> "arm64"
+        }
+        val fileName = "ubuntu-base-24.04.5-base-$arch.tar.gz"
+        return arch to "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/$fileName"
+    }
+
+    suspend fun installDistroFromOfficialCdn(
+        context: Context,
+        distro: LinuxDistro,
+        primaryAbi: String,
+        targetDir: File,
+        onProgress: (String) -> Unit
+    ): InstallResult {
+        val (label, pair) = when (distro) {
+            LinuxDistro.ALPINE_321 -> "Alpine 3.21" to alpineMiniRootfsUrlForAbi(primaryAbi)
+            LinuxDistro.DEBIAN_BOOKWORM -> "Ubuntu Base 24.04" to ubuntuBaseUrlForAbi(primaryAbi)
+        }
+        return installFromUrl(context, label, pair.first, pair.second, targetDir, onProgress)
+    }
+
     suspend fun installAlpineFromOfficialCdn(
         context: Context,
         primaryAbi: String,
         targetDir: File,
         onProgress: (String) -> Unit
-    ): InstallResult = withContext(Dispatchers.IO) {
+    ): InstallResult {
         val (arch, url) = alpineMiniRootfsUrlForAbi(primaryAbi)
-        onProgress("conectando a dl-cdn.alpinelinux.org ($arch)…")
-        val tempFile = File(context.cacheDir, "alpine_minirootfs_$arch.tar.gz")
+        return installFromUrl(context, "Alpine 3.21", arch, url, targetDir, onProgress)
+    }
+
+    private suspend fun installFromUrl(
+        context: Context,
+        label: String,
+        arch: String,
+        url: String,
+        targetDir: File,
+        onProgress: (String) -> Unit
+    ): InstallResult = withContext(Dispatchers.IO) {
+        onProgress("conectando ($label · $arch)…")
+        val tempFile = File(context.cacheDir, "rootfs_${arch}.tar.gz")
         try {
             val conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 15_000
-                readTimeout = 45_000
+                readTimeout = 90_000
                 instanceFollowRedirects = true
             }
             if (conn.responseCode !in 200..299) {
                 return@withContext InstallResult(
                     ok = false,
-                    message = "HTTP ${conn.responseCode} descargando Alpine ($arch)"
+                    message = "HTTP ${conn.responseCode} descargando $label ($arch)"
                 )
             }
             val total = conn.contentLengthLong
@@ -74,23 +111,44 @@ object RootfsInstaller {
                         readTotal += n
                         if (total > 0) {
                             val pct = ((readTotal * 100) / total).toInt().coerceIn(0, 100)
-                            onProgress("descargando alpine-$arch ($pct%)…")
+                            onProgress("descargando $label ($arch · $pct%)…")
                         } else {
-                            onProgress("descargando alpine-$arch (${readTotal / 1024} KB)…")
+                            onProgress("descargando $label ($arch · ${readTotal / 1024} KB)…")
                         }
                     }
                 }
             }
             conn.disconnect()
-            onProgress("extrayendo rootfs en ${targetDir.name}…")
+            onProgress("extrayendo $label en ${targetDir.name}…")
             tempFile.inputStream().use { fis ->
-                extractTarStream(fis, isGzip = true, targetDir = targetDir, onProgress = onProgress)
+                extractTarStream(fis, compression = Compression.GZIP, targetDir = targetDir, onProgress = onProgress)
             }
         } catch (e: Exception) {
-            InstallResult(ok = false, message = "error instalando Alpine: ${e.message}")
+            InstallResult(ok = false, message = "error instalando $label: ${e.message}")
         } finally {
             tempFile.delete()
         }
+    }
+
+    enum class Compression { NONE, GZIP, ZSTD, XZ }
+
+    fun calculateDirSizeBytes(dir: File): Long {
+        if (!dir.exists()) return 0L
+        return runCatching {
+            dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        }.getOrDefault(0L)
+    }
+
+    fun deleteRootfs(dir: File): Boolean {
+        if (!dir.exists()) return true
+        return runCatching { dir.deleteRecursively() }.getOrDefault(false)
+    }
+
+    fun bootstrapPackagesCommand(distro: LinuxDistro): String = when (distro) {
+        LinuxDistro.ALPINE_321 ->
+            "apk update && apk add --no-cache git curl bash python3 py3-pip nodejs npm build-base"
+        LinuxDistro.DEBIAN_BOOKWORM ->
+            "export DEBIAN_FRONTEND=noninteractive && apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates python3 python3-pip nodejs npm build-essential"
     }
 
     suspend fun installFromUri(
@@ -102,19 +160,24 @@ object RootfsInstaller {
     ): InstallResult = withContext(Dispatchers.IO) {
         try {
             val lower = displayName.lowercase()
-            if (lower.endsWith(".zst") || lower.endsWith(".tar.xz") || lower.endsWith(".txz")) {
-                return@withContext InstallResult(
-                    ok = false,
-                    message = "usa un archivo .tar.gz o .tar (ej: alpine-minirootfs.tar.gz o debian.tar.gz)"
-                )
-            }
             val stream = context.contentResolver.openInputStream(uri)
                 ?: return@withContext InstallResult(ok = false, message = "no se pudo abrir el archivo seleccionado")
             stream.use { raw ->
                 val buffered = BufferedInputStream(raw, 32 * 1024)
-                val isGzip = detectGzip(buffered) || lower.endsWith(".gz") || lower.endsWith(".tgz")
-                onProgress("extrayendo $displayName…")
-                extractTarStream(buffered, isGzip = isGzip, targetDir = targetDir, onProgress = onProgress)
+                val compression = when {
+                    detectXz(buffered) || lower.endsWith(".tar.xz") || lower.endsWith(".txz") || lower.endsWith(".xz") -> Compression.XZ
+                    detectZstd(buffered) || lower.endsWith(".zst") -> Compression.ZSTD
+                    detectGzip(buffered) || lower.endsWith(".gz") || lower.endsWith(".tgz") -> Compression.GZIP
+                    else -> Compression.NONE
+                }
+                val tag = when (compression) {
+                    Compression.XZ -> "xz"
+                    Compression.ZSTD -> "zstd"
+                    Compression.GZIP -> "gzip"
+                    Compression.NONE -> "tar"
+                }
+                onProgress("extrayendo $displayName ($tag)…")
+                extractTarStream(buffered, compression = compression, targetDir = targetDir, onProgress = onProgress)
             }
         } catch (e: Exception) {
             InstallResult(ok = false, message = "error extrayendo $displayName: ${e.message}")
@@ -129,9 +192,31 @@ object RootfsInstaller {
         return b0 == 0x1F && b1 == 0x8B
     }
 
+    private fun detectZstd(input: BufferedInputStream): Boolean {
+        input.mark(6)
+        val b0 = input.read()
+        val b1 = input.read()
+        val b2 = input.read()
+        val b3 = input.read()
+        input.reset()
+        return b0 == 0x28 && b1 == 0xB5 && b2 == 0x2F && b3 == 0xFD
+    }
+
+    private fun detectXz(input: BufferedInputStream): Boolean {
+        input.mark(8)
+        val b0 = input.read()
+        val b1 = input.read()
+        val b2 = input.read()
+        val b3 = input.read()
+        val b4 = input.read()
+        val b5 = input.read()
+        input.reset()
+        return b0 == 0xFD && b1 == 0x37 && b2 == 0x7A && b3 == 0x58 && b4 == 0x5A && b5 == 0x00
+    }
+
     private fun extractTarStream(
         rawStream: InputStream,
-        isGzip: Boolean,
+        compression: Compression,
         targetDir: File,
         onProgress: (String) -> Unit
     ): InstallResult {
@@ -140,10 +225,11 @@ object RootfsInstaller {
         }
         targetDir.mkdirs()
         val canonicalRoot = targetDir.canonicalPath
-        val input: InputStream = if (isGzip) {
-            GZIPInputStream(BufferedInputStream(rawStream, 32 * 1024), 32 * 1024)
-        } else {
-            BufferedInputStream(rawStream, 32 * 1024)
+        val input: InputStream = when (compression) {
+            Compression.GZIP -> GZIPInputStream(BufferedInputStream(rawStream, 32 * 1024), 32 * 1024)
+            Compression.ZSTD -> ZstdInputStream(BufferedInputStream(rawStream, 32 * 1024))
+            Compression.XZ -> XZInputStream(BufferedInputStream(rawStream, 32 * 1024))
+            Compression.NONE -> BufferedInputStream(rawStream, 32 * 1024)
         }
 
         val header = ByteArray(512)

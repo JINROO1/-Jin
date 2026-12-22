@@ -1,0 +1,279 @@
+package com.example.engine
+
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.UUID
+
+/**
+ * Persistencia completa multi-sesión del agente Pi.
+ * Guarda tanto el historial de conversación LLM como los bloques visuales TermEntry
+ * (tool calls, diffs, badges, permisos, notas de compactación) para restaurar todo al cambiar de sesión.
+ */
+class PiSessionStore(context: Context) {
+
+    private val sessionsDir = File(context.filesDir, "sessions").apply { mkdirs() }
+
+    data class LoadedSession(
+        val id: String,
+        val title: String,
+        val messages: List<AgentConversationMessage>,
+        val entries: List<TermEntry>,
+        val tokIn: Int,
+        val tokOut: Int,
+        val costUsd: Double
+    )
+
+    fun newSessionId(): String = "s_${UUID.randomUUID().toString().take(8)}"
+
+    private fun sessionFile(id: String): File {
+        val safe = id.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(40).ifEmpty { "default" }
+        return File(sessionsDir, "$safe.json")
+    }
+
+    fun saveSession(
+        id: String,
+        messages: List<AgentConversationMessage>,
+        entries: List<TermEntry>,
+        tokIn: Int,
+        tokOut: Int,
+        costUsd: Double,
+        explicitTitle: String? = null
+    ) {
+        runCatching {
+            val file = sessionFile(id)
+            val prevTitle = if (explicitTitle == null && file.exists()) {
+                runCatching { JSONObject(file.readText()).optString("title") }.getOrNull()
+            } else null
+
+            val derivedTitle = explicitTitle?.take(48)
+                ?: prevTitle?.takeIf { it.isNotBlank() && it != "sesión sin título" }
+                ?: messages.firstOrNull { it.role == "user" }?.content
+                    ?.lineSequence()?.firstOrNull()?.take(48)
+                ?: "sesión sin título"
+
+            val msgArr = JSONArray()
+            messages.takeLast(80).forEach { msg ->
+                val obj = JSONObject().put("role", msg.role).put("content", msg.content)
+                if (msg.toolExchanges.isNotEmpty()) {
+                    val exArr = JSONArray()
+                    msg.toolExchanges.take(24).forEach { ex ->
+                        exArr.put(
+                            JSONObject()
+                                .put("name", ex.name)
+                                .put("args", ex.argsSummary.take(240))
+                                .put("res", ex.resultSummary.take(400))
+                        )
+                    }
+                    obj.put("tool_exchanges", exArr)
+                }
+                msgArr.put(obj)
+            }
+
+            val entryArr = JSONArray()
+            entries.takeLast(120).forEach { e ->
+                serializeEntry(e)?.let { entryArr.put(it) }
+            }
+
+            val root = JSONObject()
+                .put("id", id)
+                .put("title", derivedTitle)
+                .put("updated_at", System.currentTimeMillis())
+                .put("tok_in", tokIn)
+                .put("tok_out", tokOut)
+                .put("cost_usd", costUsd)
+                .put("messages", msgArr)
+                .put("entries", entryArr)
+            file.writeText(root.toString())
+        }
+    }
+
+    fun loadSession(id: String): LoadedSession? {
+        val file = sessionFile(id)
+        if (!file.exists()) return null
+        return runCatching {
+            val root = JSONObject(file.readText())
+            val msgArr = root.optJSONArray("messages") ?: JSONArray()
+            val messages = buildList {
+                for (i in 0 until msgArr.length()) {
+                    val o = msgArr.getJSONObject(i)
+                    val exArr = o.optJSONArray("tool_exchanges")
+                    val exchanges = if (exArr != null) {
+                        (0 until exArr.length()).map { j ->
+                            val ex = exArr.getJSONObject(j)
+                            AgentToolExchange(
+                                name = ex.optString("name"),
+                                argsSummary = ex.optString("args"),
+                                resultSummary = ex.optString("res")
+                            )
+                        }
+                    } else emptyList()
+                    add(AgentConversationMessage(o.optString("role", "user"), o.optString("content", ""), exchanges))
+                }
+            }
+            val entryArr = root.optJSONArray("entries") ?: JSONArray()
+            val entries = buildList {
+                for (i in 0 until entryArr.length()) {
+                    deserializeEntry(entryArr.getJSONObject(i))?.let { add(it) }
+                }
+            }
+            LoadedSession(
+                id = root.optString("id", id),
+                title = root.optString("title", "sesión"),
+                messages = messages,
+                entries = entries,
+                tokIn = root.optInt("tok_in", 0),
+                tokOut = root.optInt("tok_out", 0),
+                costUsd = root.optDouble("cost_usd", 0.0)
+            )
+        }.getOrNull()
+    }
+
+    fun renameSession(id: String, newTitle: String) {
+        val file = sessionFile(id)
+        if (!file.exists()) return
+        runCatching {
+            val root = JSONObject(file.readText())
+            root.put("title", newTitle.trim().take(48).ifEmpty { "sesión" })
+            root.put("updated_at", System.currentTimeMillis())
+            file.writeText(root.toString())
+        }
+    }
+
+    fun forkSession(
+        baseTitle: String,
+        messages: List<AgentConversationMessage>,
+        entries: List<TermEntry>,
+        tokIn: Int,
+        tokOut: Int,
+        costUsd: Double
+    ): String {
+        val newId = newSessionId()
+        val forkTitle = "⑂ ${baseTitle.removePrefix("⑂ ").take(42)} (fork)"
+        saveSession(
+            id = newId,
+            messages = messages,
+            entries = entries,
+            tokIn = tokIn,
+            tokOut = tokOut,
+            costUsd = costUsd,
+            explicitTitle = forkTitle
+        )
+        return newId
+    }
+
+    fun deleteSession(id: String) {
+        sessionFile(id).delete()
+    }
+
+    fun listSessions(): List<SavedSessionInfo> {
+        return sessionsDir.listFiles { f -> f.extension == "json" }
+            .orEmpty()
+            .mapNotNull { file ->
+                runCatching {
+                    val root = JSONObject(file.readText())
+                    val arr = root.optJSONArray("messages")
+                    SavedSessionInfo(
+                        id = root.optString("id", file.nameWithoutExtension),
+                        title = root.optString("title", file.nameWithoutExtension),
+                        updatedAtMs = root.optLong("updated_at", file.lastModified()),
+                        messageCount = arr?.length() ?: 0
+                    )
+                }.getOrNull()
+            }
+            .sortedByDescending { it.updatedAtMs }
+    }
+
+    fun exportMarkdown(id: String): String {
+        val loaded = loadSession(id) ?: return "# Sesión vacía\n"
+        return buildString {
+            appendLine("# ${loaded.title}")
+            appendLine()
+            appendLine("- Tokens: ↑${loaded.tokIn} / ↓${loaded.tokOut}")
+            appendLine("- Coste estimado: $${"%.4f".format(loaded.costUsd)}")
+            appendLine()
+            loaded.entries.forEach { e ->
+                when (e) {
+                    is TermEntry.UserMsg -> appendLine("## Usuario (${e.time})\n\n${e.text}\n")
+                    is TermEntry.AgentMsg -> appendLine("## Pi\n\n${e.markdown}\n")
+                    is TermEntry.ToolBlock -> appendLine("### [${e.name}] ${e.detail} (${e.badgeText})\n```\n${e.rawOutput.take(2000)}\n```\n")
+                    is TermEntry.CompactNote -> appendLine("> ${e.summary}\n")
+                    else -> Unit
+                }
+            }
+        }
+    }
+
+    private fun serializeEntry(entry: TermEntry): JSONObject? = when (entry) {
+        is TermEntry.UserMsg -> JSONObject()
+            .put("t", "user").put("id", entry.id).put("text", entry.text).put("time", entry.time)
+        is TermEntry.AgentMsg -> JSONObject()
+            .put("t", "agent").put("id", entry.id).put("md", entry.markdown)
+            .put("meta", entry.meta ?: "")
+        is TermEntry.SysMsg -> JSONObject()
+            .put("t", "sys").put("id", entry.id).put("text", entry.text).put("err", entry.isError)
+        is TermEntry.CompactNote -> JSONObject()
+            .put("t", "compact").put("id", entry.id).put("summary", entry.summary)
+        is TermEntry.PermissionPrompt -> JSONObject()
+            .put("t", "perm").put("id", entry.id).put("cmd", entry.command)
+            .put("dec", entry.decision.name).put("shell", entry.isRealShell)
+        is TermEntry.ToolBlock -> {
+            val diffs = JSONArray()
+            entry.diffLines.take(80).forEach { dl ->
+                diffs.put(JSONObject().put("k", dl.kind.name).put("g", dl.gutter).put("x", dl.text))
+            }
+            JSONObject()
+                .put("t", "tool").put("id", entry.id)
+                .put("kind", entry.kind.name).put("icon", entry.icon)
+                .put("name", entry.name).put("detail", entry.detail)
+                .put("badge", entry.badgeText).put("bkind", entry.badgeKind.name)
+                .put("dur", entry.duration)
+                .put("raw", entry.rawOutput.take(4000))
+                .put("diffs", diffs)
+        }
+        else -> null
+    }
+
+    private fun deserializeEntry(o: JSONObject): TermEntry? = runCatching {
+        when (o.optString("t")) {
+            "user" -> TermEntry.UserMsg(o.optString("id"), o.optString("text"), o.optString("time"))
+            "agent" -> TermEntry.AgentMsg(o.optString("id"), o.optString("md"), o.optString("meta").takeIf { it.isNotBlank() })
+            "sys" -> TermEntry.SysMsg(o.optString("id"), o.optString("text"), o.optBoolean("err"))
+            "compact" -> TermEntry.CompactNote(o.optString("id"), o.optString("summary"))
+            "perm" -> TermEntry.PermissionPrompt(
+                id = o.optString("id"),
+                command = o.optString("cmd"),
+                decision = runCatching { PermDecision.valueOf(o.optString("dec")) }.getOrDefault(PermDecision.ALLOW),
+                isRealShell = o.optBoolean("shell")
+            )
+            "tool" -> {
+                val da = o.optJSONArray("diffs") ?: JSONArray()
+                val diffs = (0 until da.length()).map { i ->
+                    val d = da.getJSONObject(i)
+                    DiffLine(
+                        kind = runCatching { DiffLineKind.valueOf(d.optString("k")) }.getOrDefault(DiffLineKind.CTX),
+                        gutter = d.optString("g", " "),
+                        text = d.optString("x")
+                    )
+                }
+                val raw = o.optString("raw")
+                TermEntry.ToolBlock(
+                    id = o.optString("id"),
+                    kind = runCatching { ToolKind.valueOf(o.optString("kind")) }.getOrDefault(ToolKind.READ),
+                    icon = o.optString("icon", "◫"),
+                    name = o.optString("name"),
+                    detail = o.optString("detail"),
+                    badgeText = o.optString("badge"),
+                    badgeKind = runCatching { BadgeKind.valueOf(o.optString("bkind")) }.getOrDefault(BadgeKind.OK),
+                    duration = o.optString("dur"),
+                    diffLines = diffs,
+                    rawOutput = raw,
+                    copyPayload = raw,
+                    isOpen = false
+                )
+            }
+            else -> null
+        }
+    }.getOrNull()
+}

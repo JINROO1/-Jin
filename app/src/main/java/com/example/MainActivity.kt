@@ -1,11 +1,18 @@
 package com.example
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -67,9 +74,13 @@ import com.example.ui.PiViewModel
 import com.example.ui.components.AmbientAuroraAndParticles
 import com.example.ui.components.CommandPaletteOverlay
 import com.example.ui.components.DesignConsolePanel
+import com.example.ui.components.McpAndSkillsDialog
+import com.example.ui.components.ProviderSettingsDialog
+import com.example.ui.components.SessionsDialog
 import com.example.ui.components.ToastHostOverlay
 import com.example.ui.screens.ComponentsScreen
 import com.example.ui.screens.LinuxEnvScreen
+import com.example.ui.screens.ShellScreen
 import com.example.ui.screens.ShortcutsScreen
 import com.example.ui.screens.TerminalScreen
 import com.example.ui.screens.TokensScreen
@@ -102,9 +113,46 @@ private fun PiTerminalAppShell(
     state: com.example.engine.PiUiState
 ) {
     val palette = PiTheme.palette
+    val ptyState by vm.ptyState.collectAsStateWithLifecycle()
+    val context = androidx.compose.ui.platform.LocalContext.current
 
-    BackHandler(enabled = state.paletteOpen || state.consoleSheetOpen || state.activeTab != PiTab.TERMINAL) {
+    val imagePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri -> if (uri != null) vm.addAttachmentFromImage(uri) }
+
+    val docPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri -> if (uri != null) vm.addAttachmentFromDocument(uri) }
+
+    val folderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri -> if (uri != null) vm.importWorkspaceFolder(uri) }
+
+    val exportFolderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri -> if (uri != null) vm.exportWorkspaceFolder(uri) }
+
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { /* opcional: la app funciona igual en primer plano si se deniega */ }
+
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    BackHandler(enabled = state.paletteOpen || state.consoleSheetOpen || state.providerDialogOpen || state.sessionsDialogOpen || state.mcpDialogOpen || state.activeTab != PiTab.TERMINAL) {
         when {
+            state.mcpDialogOpen -> vm.setMcpDialogOpen(false)
+            state.sessionsDialogOpen -> vm.setSessionsDialogOpen(false)
+            state.providerDialogOpen -> vm.setProviderDialogOpen(false)
             state.paletteOpen -> vm.setPaletteOpen(false)
             state.consoleSheetOpen -> vm.setConsoleSheetOpen(false)
             else -> vm.selectTab(PiTab.TERMINAL)
@@ -162,8 +210,10 @@ private fun PiTerminalAppShell(
             // Navegación superior fiel al HTML (compacta cuando el teclado está abierto)
             TopGlassNav(
                 soundOn = state.fx.sound,
+                apiReady = state.providerKeyReady,
                 compact = imeVisible,
                 onLogoClick = { vm.selectTab(PiTab.TERMINAL) },
+                onOpenApi = { vm.setProviderDialogOpen(true) },
                 onToggleSound = vm::toggleSound,
                 onExport = vm::exportThemeJson
             )
@@ -237,9 +287,34 @@ private fun PiTerminalAppShell(
                                 onCycleModel = vm::cycleModel,
                                 onOpenPalette = { vm.setPaletteOpen(true) },
                                 onOpenConsole = { vm.setConsoleSheetOpen(true) },
+                                onOpenSessions = { vm.setSessionsDialogOpen(true) },
+                                onOpenMcp = { vm.setMcpDialogOpen(true) },
+                                onPickImage = {
+                                    imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                },
+                                onPickDocument = {
+                                    docPicker.launch(arrayOf("text/*", "application/json", "application/xml", "application/octet-stream"))
+                                },
+                                onRemoveAttachment = vm::removeAttachment,
                                 onHistoryUp = vm::historyUp,
                                 onHistoryDown = vm::historyDown,
+                                onForkFromEntry = vm::forkSessionFromEntry,
+                                onRegenerateLast = vm::regenerateLastTurn,
+                                onRevertLastEdit = vm::revertLastCheckpoint,
                                 showConsoleButton = !isWide
+                            )
+                            PiTab.PTY -> ShellScreen(
+                                ptyState = ptyState,
+                                terminalBuffer = vm.terminalBuffer,
+                                diag = state.envDiagnostics,
+                                onStart = vm::startPty,
+                                onStop = vm::stopPty,
+                                onSendLine = vm::sendPtyLine,
+                                onSendRaw = vm::sendPtyRaw,
+                                onSendArrow = vm::sendPtyArrow,
+                                onResize = vm::resizePty,
+                                onClear = vm::clearPtyOutput,
+                                onCopy = vm::copyToClipboard
                             )
                             PiTab.ENTORNO -> LinuxEnvScreen(
                                 state = state,
@@ -250,8 +325,10 @@ private fun PiTerminalAppShell(
                                 onToggleKillOnExit = vm::toggleKillOnExit,
                                 onRefresh = vm::refreshDiagnostics,
                                 onTestInTerminal = vm::testLaunchPlanInTerminal,
-                                onInstallAlpine = vm::installAlpineRootfs,
+                                onInstallDistro = vm::installDistroRootfs,
                                 onInstallFromUri = vm::installRootfsFromUri,
+                                onDeleteRootfs = vm::deleteInstalledRootfs,
+                                onBootstrapPackages = vm::bootstrapRootfsPackages,
                                 onSelfCheckProot = vm::runProotSelfCheck,
                                 onCopy = vm::copyToClipboard
                             )
@@ -314,6 +391,53 @@ private fun PiTerminalAppShell(
             }
         }
 
+        // Diálogo seguro de configuración del proveedor LLM (BYOK + Android Keystore)
+        if (state.providerDialogOpen) {
+            ProviderSettingsDialog(
+                initialConfig = state.providerConfig,
+                hasStoredKeyFor = vm::hasStoredKeyFor,
+                onSave = vm::saveProviderConfig,
+                onDismiss = { vm.setProviderDialogOpen(false) }
+            )
+        }
+
+        // Diálogo multi-sesión + importación de carpeta SAF + reglas de permisos
+        if (state.sessionsDialogOpen) {
+            SessionsDialog(
+                activeSessionId = state.activeSessionId,
+                sessions = state.savedSessions,
+                alwaysAllowedCount = state.alwaysAllowedCommands.size,
+                checkpointCount = state.checkpointCount,
+                onNewSession = vm::createNewSession,
+                onSelectSession = vm::switchSession,
+                onRenameSession = vm::renameSession,
+                onExportSession = vm::exportSessionMarkdown,
+                onDeleteSession = vm::deleteSession,
+                onClearAlwaysAllowed = vm::clearAlwaysAllowed,
+                onUndoEdit = vm::revertLastCheckpoint,
+                onImportFolder = { folderPicker.launch(null) },
+                onExportFolder = { exportFolderPicker.launch(null) },
+                onDismiss = { vm.setSessionsDialogOpen(false) }
+            )
+        }
+
+        // Diálogo de servidores MCP (Streamable HTTP JSON-RPC) y Skills locales
+        if (state.mcpDialogOpen) {
+            McpAndSkillsDialog(
+                servers = state.mcpServers,
+                discoveredTools = state.mcpTools,
+                skills = state.skills,
+                onAddServer = vm::addMcpServer,
+                onToggleServer = vm::toggleMcpServer,
+                onDeleteServer = vm::deleteMcpServer,
+                onRefreshMcpTools = { vm.refreshMcpTools(silent = false) },
+                onAddSkill = vm::addSkill,
+                onToggleSkill = vm::toggleSkill,
+                onDeleteSkill = vm::deleteSkill,
+                onDismiss = { vm.setMcpDialogOpen(false) }
+            )
+        }
+
         // Paleta de comandos ⌃K
         CommandPaletteOverlay(
             open = state.paletteOpen,
@@ -338,8 +462,10 @@ private fun PiTerminalAppShell(
 @Composable
 private fun TopGlassNav(
     soundOn: Boolean,
+    apiReady: Boolean,
     compact: Boolean,
     onLogoClick: () -> Unit,
+    onOpenApi: () -> Unit,
     onToggleSound: () -> Unit,
     onExport: () -> Unit
 ) {
@@ -397,6 +523,34 @@ private fun TopGlassNav(
         }
 
         Spacer(Modifier.weight(1f))
+
+        // Botón proveedor / API Key
+        Row(
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(9.dp))
+                .background(palette.surface)
+                .border(1.dp, if (apiReady) palette.accents.green.copy(alpha = 0.55f) else palette.accents.amber.copy(alpha = 0.55f), RoundedCornerShape(9.dp))
+                .clickable(onClick = onOpenApi)
+                .testTag("nav_api_button")
+                .padding(horizontal = 9.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(if (apiReady) palette.accents.green else palette.accents.amber)
+            )
+            Text(
+                text = "API",
+                fontFamily = JetBrainsMonoFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 11.sp,
+                color = if (apiReady) palette.accents.green else palette.accents.amber
+            )
+        }
 
         // Botón sonido
         Row(

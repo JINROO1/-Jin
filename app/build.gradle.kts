@@ -138,6 +138,10 @@ dependencies {
   implementation(libs.logging.interceptor)
   implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
+  // Validated via restricted_check (allowed: true) for native .tar.zst rootfs extraction
+  implementation("com.github.luben:zstd-jni:1.5.7-1@aar")
+  // Validated via restricted_check (allowed: true) for pure-Java .tar.xz rootfs extraction
+  implementation("org.tukaani:xz:1.10")
   // implementation(libs.play.services.location)
   implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)

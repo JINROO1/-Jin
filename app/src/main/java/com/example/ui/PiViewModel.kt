@@ -1,34 +1,56 @@
 package com.example.ui
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.engine.AgentConversationMessage
+import com.example.engine.AgentLoopEvent
 import com.example.engine.AndroidLinuxEnv
 import com.example.engine.BadgeKind
-import com.example.engine.CodeLine
 import com.example.engine.CostRow
 import com.example.engine.DiffLine
 import com.example.engine.DiffLineKind
 import com.example.engine.LinuxBackend
 import com.example.engine.LinuxDistro
+import com.example.engine.LinuxEnvDiagnostics
+import com.example.engine.McpToolDef
 import com.example.engine.PI_COMMANDS
 import com.example.engine.PI_MODELS
 import com.example.engine.PaletteAction
 import com.example.engine.PermDecision
+import com.example.engine.PiAgentClient
+import com.example.engine.PiAttachment
+import com.example.engine.PiAttachmentUtils
+import com.example.engine.PiBackgroundService
+import com.example.engine.PiCheckpointStore
 import com.example.engine.PiExportUtils
 import com.example.engine.PiFxSettings
+import com.example.engine.PiKeyStore
+import com.example.engine.PiMcpClient
 import com.example.engine.PiMode
 import com.example.engine.PiNativeBridge
 import com.example.engine.PiPreferences
+import com.example.engine.PiPricing
+import com.example.engine.PiProvider
+import com.example.engine.PiProviderConfig
+import com.example.engine.PiSessionStore
+import com.example.engine.PiSkillsStore
 import com.example.engine.PiSoundSynth
 import com.example.engine.PiTab
 import com.example.engine.PiThemeId
 import com.example.engine.PiUiState
+import com.example.engine.PtyMode
+import com.example.engine.PtySessionController
+import com.example.engine.PtyUiState
+import com.example.engine.RootfsInstaller
 import com.example.engine.TermEntry
 import com.example.engine.ToastMessage
 import com.example.engine.ToolKind
-import com.example.engine.normalizeText
+import com.example.engine.Vt100TerminalBuffer
+import com.example.engine.WorkspaceImporter
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,19 +58,33 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
-import kotlin.math.roundToInt
 import kotlin.random.Random
 
 class PiViewModel(application: Application) : AndroidViewModel(application) {
 
     private val prefs = PiPreferences(application)
+    private val keyStore = PiKeyStore(application)
+    private val sessionStore = PiSessionStore(application)
+    private val skillsStore = PiSkillsStore(application)
+    private val checkpointStore = PiCheckpointStore(application)
+    private val mcpClient = PiMcpClient(application, keyStore)
+    private val agentClient = PiAgentClient()
+    private val ptyController = PtySessionController(viewModelScope)
+
     private val _state = MutableStateFlow(PiUiState())
     val state: StateFlow<PiUiState> = _state.asStateFlow()
+    val ptyState: StateFlow<PtyUiState> = ptyController.state
+    val terminalBuffer: Vt100TerminalBuffer get() = ptyController.terminalBuffer
 
+    private val conversationHistory = mutableListOf<AgentConversationMessage>()
     private var activeJob: Job? = null
     private var pendingPermId: String? = null
     private var pendingPermDeferred: CompletableDeferred<PermDecision>? = null
@@ -60,14 +96,16 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         val savedFx = prefs.loadFx()
         val savedBackend = prefs.loadBackend()
         val savedDistro = prefs.loadDistro()
-        PiSoundSynth.enabled = prefs.loadFx().sound
+        val savedAlwaysAllowed = prefs.loadAlwaysAllowed()
+        val activeSessionId = prefs.loadActiveSessionId()
+        val savedProvider = keyStore.loadProviderConfig()
+        val savedKeyReady = !savedProvider.provider.requiresKey || keyStore.hasKey(savedProvider.provider.key)
+        val savedServers = mcpClient.loadServers()
+        val savedSkills = skillsStore.loadSkills()
+        PiSoundSynth.enabled = savedFx.sound
 
         val diag = AndroidLinuxEnv.inspect(application, savedDistro)
-        val effectiveBackend = if (savedBackend == LinuxBackend.CHROOT && !diag.hasRoot) {
-            LinuxBackend.PROOT
-        } else {
-            savedBackend
-        }
+        val effectiveBackend = if (savedBackend == LinuxBackend.CHROOT && !diag.hasRoot) LinuxBackend.PROOT else savedBackend
         val plan = PiNativeBridge.buildLaunchPlan(
             backend = effectiveBackend,
             distro = savedDistro,
@@ -75,6 +113,16 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             binds = listOf("/sdcard", "/dev", "/proc", "/sys", "/tmp"),
             link2Symlink = true,
             killOnExit = true
+        )
+
+        val loadedSession = sessionStore.loadSession(activeSessionId)
+        if (loadedSession != null) conversationHistory.addAll(loadedSession.messages)
+
+        val seedEntries = buildInitialEntries(
+            diag = diag,
+            providerConfig = savedProvider,
+            keyReady = savedKeyReady,
+            loaded = loadedSession
         )
 
         _state.update {
@@ -85,10 +133,38 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                 distro = savedDistro,
                 envDiagnostics = diag,
                 launchPlan = plan,
-                entries = buildSeedEntries(diag.rustSoLoaded)
+                rootfsSizeMb = RootfsInstaller.calculateDirSizeBytes(File(diag.rootfsDir)) / (1024L * 1024L),
+                checkpointCount = checkpointStore.count(),
+                providerConfig = savedProvider,
+                providerKeyReady = savedKeyReady,
+                activeSessionId = activeSessionId,
+                savedSessions = sessionStore.listSessions(),
+                mcpServers = savedServers,
+                skills = savedSkills,
+                alwaysAllowedCommands = savedAlwaysAllowed,
+                tokIn = loadedSession?.tokIn ?: 0,
+                tokOut = loadedSession?.tokOut ?: 0,
+                costUsd = loadedSession?.costUsd ?: 0.0,
+                exchanges = loadedSession?.messages?.count { m -> m.role == "assistant" } ?: 0,
+                entries = seedEntries
             )
         }
-        PiSoundSynth.enabled = savedFx.sound
+
+        // Sincronizar servicio en primer plano (Android 15 specialUse)
+        ptyController.setRunningListener { running, label ->
+            if (running) PiBackgroundService.updateStatus(getApplication(), label)
+            else syncBgServiceIdle()
+        }
+        PiBackgroundService.setStopListener {
+            viewModelScope.launch {
+                interrupt()
+                stopPty()
+            }
+        }
+
+        if (savedServers.any { it.enabled }) {
+            refreshMcpTools(silent = true)
+        }
 
         viewModelScope.launch {
             while (true) {
@@ -98,11 +174,38 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    override fun onCleared() {
+        PiBackgroundService.setStopListener(null)
+        agentClient.cancelActiveCall()
+        ptyController.stop()
+        PiBackgroundService.stop(getApplication())
+        super.onCleared()
+    }
+
+    private fun syncBgServiceIdle() {
+        if (!_state.value.busy && !_state.value.rootfsBusy && !ptyState.value.running) {
+            PiBackgroundService.stop(getApplication())
+        }
+    }
+
     private fun uid(): String = UUID.randomUUID().toString().take(8)
     private fun nowTime(): String = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
 
+    private fun persistCurrentSession() {
+        val st = _state.value
+        sessionStore.saveSession(
+            id = st.activeSessionId,
+            messages = conversationHistory,
+            entries = st.entries,
+            tokIn = st.tokIn,
+            tokOut = st.tokOut,
+            costUsd = st.costUsd
+        )
+        _state.update { it.copy(savedSessions = sessionStore.listSessions()) }
+    }
+
     // ---------------------------------------------------------
-    // Navegación, tema, consola y utilidades
+    // Navegación, diálogos, tema y consola
     // ---------------------------------------------------------
 
     fun selectTab(tab: PiTab) {
@@ -120,10 +223,322 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         if (open) PiSoundSynth.tick()
     }
 
-    fun setPromptText(text: String) {
-        if (text.length > _state.value.promptText.length) {
-            PiSoundSynth.key()
+    fun setProviderDialogOpen(open: Boolean) {
+        _state.update { it.copy(providerDialogOpen = open) }
+        if (open) PiSoundSynth.tick()
+    }
+
+    fun setSessionsDialogOpen(open: Boolean) {
+        if (open) _state.update { it.copy(savedSessions = sessionStore.listSessions()) }
+        _state.update { it.copy(sessionsDialogOpen = open) }
+        if (open) PiSoundSynth.tick()
+    }
+
+    fun setMcpDialogOpen(open: Boolean) {
+        _state.update { it.copy(mcpDialogOpen = open) }
+        if (open) PiSoundSynth.tick()
+    }
+
+    fun hasStoredKeyFor(provider: PiProvider): Boolean = keyStore.hasKey(provider.key)
+
+    fun saveProviderConfig(config: PiProviderConfig, newApiKey: String?) {
+        keyStore.saveProviderConfig(config)
+        if (!newApiKey.isNullOrBlank()) keyStore.saveApiKey(config.provider.key, newApiKey)
+        val keyReady = !config.provider.requiresKey || keyStore.hasKey(config.provider.key)
+        _state.update { it.copy(providerConfig = config, providerKeyReady = keyReady, providerDialogOpen = false) }
+        PiSoundSynth.ok()
+        showToast("proveedor activo: ${config.provider.label} · ${config.model}", "✔")
+    }
+
+    // ---------------------------------------------------------
+    // Multi-sesión y reglas de permisos persistentes
+    // ---------------------------------------------------------
+
+    fun createNewSession() {
+        if (_state.value.busy) {
+            showToast("interrumpe la ejecución primero (esc)", "⚠", isWarning = true)
+            return
         }
+        val newId = sessionStore.newSessionId()
+        prefs.saveActiveSessionId(newId)
+        conversationHistory.clear()
+        val diag = _state.value.envDiagnostics ?: AndroidLinuxEnv.inspect(getApplication(), _state.value.distro)
+        _state.update {
+            it.copy(
+                activeSessionId = newId,
+                tokIn = 0,
+                tokOut = 0,
+                costUsd = 0.0,
+                exchanges = 0,
+                compacted = false,
+                attachments = emptyList(),
+                entries = buildInitialEntries(diag, it.providerConfig, it.providerKeyReady, null),
+                savedSessions = sessionStore.listSessions()
+            )
+        }
+        PiSoundSynth.ok()
+        showToast("nueva sesión creada", "+")
+    }
+
+    fun switchSession(sessionId: String) {
+        if (_state.value.busy) {
+            showToast("interrumpe la ejecución primero (esc)", "⚠", isWarning = true)
+            return
+        }
+        val loaded = sessionStore.loadSession(sessionId) ?: return
+        prefs.saveActiveSessionId(sessionId)
+        conversationHistory.clear()
+        conversationHistory.addAll(loaded.messages)
+        val diag = _state.value.envDiagnostics ?: AndroidLinuxEnv.inspect(getApplication(), _state.value.distro)
+        _state.update {
+            it.copy(
+                activeSessionId = sessionId,
+                tokIn = loaded.tokIn,
+                tokOut = loaded.tokOut,
+                costUsd = loaded.costUsd,
+                exchanges = loaded.messages.count { m -> m.role == "assistant" },
+                compacted = false,
+                attachments = emptyList(),
+                entries = buildInitialEntries(diag, it.providerConfig, it.providerKeyReady, loaded),
+                savedSessions = sessionStore.listSessions()
+            )
+        }
+        PiSoundSynth.tick()
+        showToast("sesión abierta: ${loaded.title}", "◫")
+    }
+
+    fun renameSession(sessionId: String, title: String) {
+        sessionStore.renameSession(sessionId, title)
+        _state.update { it.copy(savedSessions = sessionStore.listSessions()) }
+        showToast("sesión renombrada", "✔")
+    }
+
+    fun deleteSession(sessionId: String) {
+        sessionStore.deleteSession(sessionId)
+        val list = sessionStore.listSessions()
+        if (sessionId == _state.value.activeSessionId) {
+            val next = list.firstOrNull()
+            if (next != null) switchSession(next.id) else createNewSession()
+        } else {
+            _state.update { it.copy(savedSessions = list) }
+        }
+        showToast("sesión eliminada", "⌫")
+    }
+
+    fun exportSessionMarkdown(sessionId: String) {
+        val md = sessionStore.exportMarkdown(sessionId)
+        PiExportUtils.copyToClipboard(getApplication(), "pi-session.md", md)
+        runCatching { PiExportUtils.shareText(getApplication(), "pi-session.md", md) }
+        showToast("sesión exportada en Markdown", "↓")
+    }
+
+    fun clearAlwaysAllowed() {
+        prefs.saveAlwaysAllowed(emptySet())
+        _state.update { it.copy(alwaysAllowedCommands = emptySet()) }
+        showToast("reglas «permitir siempre» eliminadas", "↺")
+    }
+
+    fun revertLastCheckpoint() {
+        val ws = _state.value.envDiagnostics?.workspaceDir ?: return
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) { checkpointStore.revertLast(ws) }
+            _state.update { it.copy(checkpointCount = checkpointStore.count()) }
+            val msg = res.getOrElse { it.message ?: "no hay checkpoints para revertir" }
+            if (res.isSuccess) {
+                appendEntry(TermEntry.SysMsg(uid(), "↶ $msg"))
+                PiSoundSynth.ok()
+                showToast(msg, "↶")
+            } else {
+                showToast(msg, "ℹ", isWarning = true)
+            }
+        }
+    }
+
+    fun forkSessionFromEntry(entryId: String) {
+        if (_state.value.busy) {
+            showToast("interrumpe la ejecución primero (esc)", "⚠", isWarning = true)
+            return
+        }
+        val st = _state.value
+        val idx = st.entries.indexOfFirst { it.id == entryId }
+        if (idx < 0) return
+        val keptEntries = st.entries.subList(0, idx + 1).toList()
+        val msgCount = keptEntries.count { it is TermEntry.UserMsg || it is TermEntry.AgentMsg }
+        val keptMsgs = conversationHistory.take(msgCount.coerceAtLeast(1))
+        val curTitle = st.savedSessions.firstOrNull { it.id == st.activeSessionId }?.title ?: "sesión"
+        val newId = sessionStore.forkSession(curTitle, keptMsgs, keptEntries, st.tokIn, st.tokOut, st.costUsd)
+        switchSession(newId)
+        PiSoundSynth.chime()
+        showToast("sesión bifurcada (fork)", "⑂")
+    }
+
+    fun regenerateLastTurn() {
+        if (_state.value.busy) {
+            showToast("pi está trabajando — esc para interrumpir", "⚠", isWarning = true)
+            return
+        }
+        val lastUserIdx = conversationHistory.indexOfLast { it.role == "user" }
+        if (lastUserIdx < 0) {
+            showToast("no hay turno previo que regenerar", "ℹ")
+            return
+        }
+        val lastUserText = conversationHistory[lastUserIdx].content
+        while (conversationHistory.size > lastUserIdx) {
+            conversationHistory.removeAt(conversationHistory.lastIndex)
+        }
+        val entries = _state.value.entries.toMutableList()
+        val lastUserEntryIdx = entries.indexOfLast { it is TermEntry.UserMsg }
+        if (lastUserEntryIdx >= 0) {
+            while (entries.size > lastUserEntryIdx) {
+                entries.removeAt(entries.lastIndex)
+            }
+            _state.update { it.copy(entries = entries) }
+        }
+        submit(lastUserText)
+    }
+
+    // ---------------------------------------------------------
+    // Adjuntos (Photo Picker / SAF) y carpeta de proyecto SAF
+    // ---------------------------------------------------------
+
+    fun addAttachmentFromImage(uri: Uri) {
+        viewModelScope.launch {
+            val att = PiAttachmentUtils.fromImageUri(getApplication(), uri)
+            if (att != null) {
+                _state.update { it.copy(attachments = (it.attachments + att).takeLast(4)) }
+                showToast("imagen adjunta: ${att.displayName}", "▣")
+            } else {
+                showToast("no se pudo leer la imagen", "✖", isError = true)
+            }
+        }
+    }
+
+    fun addAttachmentFromDocument(uri: Uri) {
+        viewModelScope.launch {
+            val att = PiAttachmentUtils.fromDocumentUri(getApplication(), uri)
+            if (att != null) {
+                _state.update { it.copy(attachments = (it.attachments + att).takeLast(4)) }
+                showToast("adjunto: ${att.displayName}", "◫")
+            } else {
+                showToast("no se pudo leer el archivo", "✖", isError = true)
+            }
+        }
+    }
+
+    fun removeAttachment(id: String) {
+        _state.update { it.copy(attachments = it.attachments.filterNot { a -> a.id == id }) }
+    }
+
+    fun importWorkspaceFolder(treeUri: Uri) {
+        val diag = _state.value.envDiagnostics ?: return
+        val ws = File(diag.workspaceDir)
+        PiBackgroundService.updateStatus(getApplication(), "Importando carpeta al workspace…")
+        viewModelScope.launch {
+            val res = WorkspaceImporter.importDocumentTree(getApplication(), treeUri, ws) { msg ->
+                _state.update { it.copy(rootfsStatus = msg) }
+            }
+            syncBgServiceIdle()
+            if (res.ok) {
+                appendEntry(TermEntry.SysMsg(uid(), "✔ ${res.message}"))
+                PiSoundSynth.chime()
+                showToast(res.message, "✔")
+            } else {
+                showToast(res.message, "✖", isError = true)
+            }
+        }
+    }
+
+    fun exportWorkspaceFolder(treeUri: Uri) {
+        val diag = _state.value.envDiagnostics ?: return
+        val ws = File(diag.workspaceDir)
+        PiBackgroundService.updateStatus(getApplication(), "Exportando workspace…")
+        viewModelScope.launch {
+            val res = WorkspaceImporter.exportWorkspaceToTree(getApplication(), treeUri, ws) { msg ->
+                _state.update { it.copy(rootfsStatus = msg) }
+            }
+            syncBgServiceIdle()
+            if (res.ok) {
+                appendEntry(TermEntry.SysMsg(uid(), "↑ ${res.message}"))
+                PiSoundSynth.chime()
+                showToast(res.message, "↑")
+            } else {
+                showToast(res.message, "✖", isError = true)
+            }
+        }
+    }
+
+    // ---------------------------------------------------------
+    // MCP & Skills
+    // ---------------------------------------------------------
+
+    fun addMcpServer(name: String, url: String, token: String?, transport: String = "http") {
+        val res = mcpClient.addOrUpdateServer(name, url, token, transport = transport)
+        if (res.isSuccess) {
+            _state.update { it.copy(mcpServers = mcpClient.loadServers()) }
+            refreshMcpTools(silent = false)
+        } else {
+            showToast(res.exceptionOrNull()?.message ?: "configuración MCP inválida", "✖", isError = true)
+        }
+    }
+
+    fun toggleMcpServer(id: String, enabled: Boolean) {
+        val next = mcpClient.toggleServer(id, enabled)
+        _state.update { it.copy(mcpServers = next) }
+        refreshMcpTools(silent = true)
+    }
+
+    fun deleteMcpServer(id: String) {
+        val next = mcpClient.removeServer(id)
+        _state.update { st -> st.copy(mcpServers = next, mcpTools = st.mcpTools.filterNot { it.serverId == id }) }
+        showToast("servidor MCP eliminado", "⌫")
+    }
+
+    fun refreshMcpTools(silent: Boolean = false) {
+        val enabled = mcpClient.loadServers().filter { it.enabled }
+        if (enabled.isEmpty()) {
+            _state.update { it.copy(mcpTools = emptyList()) }
+            if (!silent) showToast("no hay servidores MCP activos", "ℹ")
+            return
+        }
+        val diag = _state.value.envDiagnostics
+        val plan = _state.value.launchPlan
+        viewModelScope.launch {
+            val all = mutableListOf<McpToolDef>()
+            var errors = 0
+            enabled.forEach { srv ->
+                val res = mcpClient.discoverTools(srv, diag, plan)
+                if (res.isSuccess) all += res.getOrDefault(emptyList())
+                else {
+                    errors++
+                    if (!silent) showToast("${srv.name}: ${res.exceptionOrNull()?.message}", "⚠", isWarning = true)
+                }
+            }
+            _state.update { it.copy(mcpTools = all) }
+            if (!silent) showToast("MCP: ${all.size} herramientas activas" + if (errors > 0) " ($errors err)" else "", "✔")
+        }
+    }
+
+    fun addSkill(name: String, description: String, prompt: String) {
+        val next = skillsStore.addSkill(name, description, prompt)
+        _state.update { it.copy(skills = next) }
+        showToast("skill guardada: $name", "✔")
+    }
+
+    fun toggleSkill(id: String, enabled: Boolean) {
+        _state.update { it.copy(skills = skillsStore.toggleSkill(id, enabled)) }
+    }
+
+    fun deleteSkill(id: String) {
+        _state.update { it.copy(skills = skillsStore.deleteSkill(id)) }
+        showToast("skill eliminada", "⌫")
+    }
+
+    // ---------------------------------------------------------
+    // Fx, sonido, modo, modelo, export
+    // ---------------------------------------------------------
+
+    fun setPromptText(text: String) {
+        if (text.length > _state.value.promptText.length) PiSoundSynth.key()
         _state.update { it.copy(promptText = text) }
     }
 
@@ -132,7 +547,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(themeId = themeId) }
         if (!silent) {
             PiSoundSynth.sweep()
-            showToast("tema «${themeId.label.lowercase()}» aplicado a toda la interfaz", "✔")
+            showToast("tema «${themeId.label.lowercase()}» aplicado", "✔")
         }
     }
 
@@ -148,10 +563,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         PiSoundSynth.enabled = next
         updateFx { it.copy(sound = next) }
         if (next) PiSoundSynth.ok()
-        showToast(
-            text = if (next) "sonido activado — teclas y eventos" else "todo silenciado",
-            icon = if (next) "♪" else "∅"
-        )
+        showToast(if (next) "sonido activado" else "todo silenciado", if (next) "♪" else "∅")
     }
 
     fun resetDesign() {
@@ -165,12 +577,11 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun randomizeDesign() {
-        val themes = PiThemeId.entries
-        val pick = themes[Random.nextInt(themes.size)]
+        val pick = PiThemeId.entries[Random.nextInt(PiThemeId.entries.size)]
         val nextFx = PiFxSettings(
-            glow = (0.25f + Random.nextFloat() * 0.65f),
-            bloom = (0.20f + Random.nextFloat() * 0.70f),
-            scanlines = (0.04f + Random.nextFloat() * 0.30f),
+            glow = 0.25f + Random.nextFloat() * 0.65f,
+            bloom = 0.20f + Random.nextFloat() * 0.70f,
+            scanlines = 0.04f + Random.nextFloat() * 0.30f,
             curvatureDp = (2 + Random.nextInt(25)).toFloat(),
             fontSizeSp = (24 + Random.nextInt(10)) / 2f,
             lineHeight = (28 + Random.nextInt(9)) / 20f,
@@ -183,47 +594,42 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(fx = nextFx) }
         applyTheme(pick, silent = true)
         PiSoundSynth.sweep()
-        showToast("diseño aleatorizado — tema «${pick.label.lowercase()}»", "⚄")
+        showToast("diseño aleatorizado — «${pick.label.lowercase()}»", "⚄")
     }
 
     fun toggleMode() {
         val next = if (_state.value.mode == PiMode.BUILD) PiMode.PLAN else PiMode.BUILD
         _state.update { it.copy(mode = next) }
         PiSoundSynth.tick()
-        val note = if (next == PiMode.PLAN) {
-            "nada se ejecuta sin aprobación"
-        } else {
-            "ejecución permitida"
-        }
-        showToast("modo ${next.label} — $note", "●")
+        showToast(
+            if (next == PiMode.PLAN) "modo plan — pide permiso antes de editar/ejecutar"
+            else "modo build — ejecución ágil",
+            "●"
+        )
     }
 
     fun cycleModel() {
-        _state.update { it.copy(modelIndex = (it.modelIndex + 1) % PI_MODELS.size) }
+        val nextIdx = (_state.value.modelIndex + 1) % PI_MODELS.size
+        val nextModel = PI_MODELS[nextIdx]
+        val updatedCfg = _state.value.providerConfig.copy(model = nextModel)
+        keyStore.saveProviderConfig(updatedCfg)
+        _state.update { it.copy(modelIndex = nextIdx, providerConfig = updatedCfg) }
         PiSoundSynth.ok()
-        showToast("modelo activo: ${_state.value.activeModel}", "◉")
+        showToast("modelo: $nextModel", "◉")
     }
 
     fun toggleDemoTask(taskId: String) {
         _state.update { st ->
-            st.copy(
-                demoTasks = st.demoTasks.map { t ->
-                    if (t.id == taskId) t.copy(done = !t.done) else t
-                }
-            )
+            st.copy(demoTasks = st.demoTasks.map { t -> if (t.id == taskId) t.copy(done = !t.done) else t })
         }
         PiSoundSynth.tick()
     }
 
     fun toggleToolOpen(entryId: String) {
         _state.update { st ->
-            st.copy(
-                entries = st.entries.map { entry ->
-                    if (entry is TermEntry.ToolBlock && entry.id == entryId) {
-                        entry.copy(isOpen = !entry.isOpen)
-                    } else entry
-                }
-            )
+            st.copy(entries = st.entries.map { e ->
+                if (e is TermEntry.ToolBlock && e.id == entryId) e.copy(isOpen = !e.isOpen) else e
+            })
         }
         PiSoundSynth.tick()
     }
@@ -231,35 +637,20 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     fun copyToClipboard(label: String, text: String) {
         PiExportUtils.copyToClipboard(getApplication(), label, text)
         PiSoundSynth.ok()
-        showToast("$label copiado al portapapeles", "⧉")
+        showToast("$label copiado", "⧉")
     }
 
     fun exportThemeJson() {
         val st = _state.value
         val json = PiExportUtils.buildThemeJson(st.themeId, st.fx)
         PiExportUtils.copyToClipboard(getApplication(), "pi-theme-${st.themeId.key}.json", json)
-        runCatching {
-            PiExportUtils.shareText(
-                getApplication(),
-                "pi-theme-${st.themeId.key}.json",
-                json
-            )
-        }
+        runCatching { PiExportUtils.shareText(getApplication(), "pi-theme-${st.themeId.key}.json", json) }
         PiSoundSynth.chime()
         showToast("pi-theme-${st.themeId.key}.json listo y copiado", "↓")
     }
 
-    fun copyCssVars() {
-        val st = _state.value
-        val css = PiExportUtils.buildCssVars(st.themeId, st.fx)
-        copyToClipboard("variables css", css)
-    }
-
-    fun copyAnsi16() {
-        val st = _state.value
-        val json = PiExportUtils.buildAnsiJson(st.themeId)
-        copyToClipboard("paleta ansi-16", json)
-    }
+    fun copyCssVars() = copyToClipboard("variables css", PiExportUtils.buildCssVars(_state.value.themeId, _state.value.fx))
+    fun copyAnsi16() = copyToClipboard("paleta ansi-16", PiExportUtils.buildAnsiJson(_state.value.themeId))
 
     fun showToast(
         text: String,
@@ -270,15 +661,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         onAction: (() -> Unit)? = null
     ) {
         val id = ++toastSeq
-        val toast = ToastMessage(
-            id = id,
-            icon = icon,
-            text = text,
-            isWarning = isWarning,
-            isError = isError,
-            actionLabel = actionLabel,
-            onAction = onAction
-        )
+        val toast = ToastMessage(id, icon, text, isWarning, isError, actionLabel, onAction)
         _state.update { it.copy(toasts = (it.toasts + toast).takeLast(3)) }
         viewModelScope.launch {
             delay(if (onAction != null) 6000L else 3800L)
@@ -291,24 +674,36 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // ---------------------------------------------------------
-    // Entorno Linux / proot / chroot (Android 15 ARM64)
+    // PTY interactivo VT100/xterm (Rust JNI)
+    // ---------------------------------------------------------
+
+    fun startPty(mode: PtyMode): Boolean {
+        val diag = _state.value.envDiagnostics ?: return false
+        return ptyController.start(mode, diag, _state.value.launchPlan, _state.value.distro)
+    }
+
+    fun stopPty() = ptyController.stop()
+    fun sendPtyLine(line: String) = ptyController.sendLine(line)
+    fun sendPtyRaw(data: String) = ptyController.sendRaw(data)
+    fun sendPtyArrow(dir: Char) = ptyController.sendArrow(dir)
+    fun resizePty(rows: Int, cols: Int) = ptyController.resize(rows, cols)
+    fun clearPtyOutput() = ptyController.clearOutput()
+
+    // ---------------------------------------------------------
+    // Entorno Linux / proot / chroot / Rootfs (.tar.gz / .tar.zst)
     // ---------------------------------------------------------
 
     fun selectBackend(backend: LinuxBackend) {
         val diag = _state.value.envDiagnostics ?: return
         if (backend == LinuxBackend.CHROOT && !diag.hasRoot) {
             PiSoundSynth.err()
-            showToast(
-                text = "chroot requiere root — dispositivo sin su/Magisk/KernelSU",
-                icon = "⚠",
-                isWarning = true
-            )
+            showToast("chroot requiere root — sin su/Magisk/KernelSU", "⚠", isWarning = true)
             return
         }
         prefs.saveBackend(backend)
         rebuildLaunchPlan(backend = backend)
         PiSoundSynth.ok()
-        showToast("backend cambiado a ${backend.label}", "✔")
+        showToast("backend: ${backend.label}", "✔")
     }
 
     fun selectDistro(distro: LinuxDistro) {
@@ -320,8 +715,8 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleBind(bindPath: String) {
-        val current = _state.value.binds
-        val next = if (bindPath in current) current - bindPath else current + bindPath
+        val cur = _state.value.binds
+        val next = if (bindPath in cur) cur - bindPath else cur + bindPath
         _state.update { it.copy(binds = next) }
         rebuildLaunchPlan(binds = next)
         PiSoundSynth.tick()
@@ -345,34 +740,20 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         val diag = AndroidLinuxEnv.inspect(getApplication(), _state.value.distro)
         rebuildLaunchPlan(diag = diag)
         PiSoundSynth.ok()
-        showToast("diagnóstico Android 15 actualizado", "↺")
+        showToast("diagnóstico actualizado", "↺")
     }
 
     private fun rebuildLaunchPlan(
         backend: LinuxBackend = _state.value.backend,
         distro: LinuxDistro = _state.value.distro,
-        diag: com.example.engine.LinuxEnvDiagnostics = _state.value.envDiagnostics
-            ?: AndroidLinuxEnv.inspect(getApplication(), distro),
+        diag: LinuxEnvDiagnostics = _state.value.envDiagnostics ?: AndroidLinuxEnv.inspect(getApplication(), distro),
         binds: List<String> = _state.value.binds,
         link2Symlink: Boolean = _state.value.link2Symlink,
         killOnExit: Boolean = _state.value.killOnExit
     ) {
-        val plan = PiNativeBridge.buildLaunchPlan(
-            backend = backend,
-            distro = distro,
-            diag = diag,
-            binds = binds,
-            link2Symlink = link2Symlink,
-            killOnExit = killOnExit
-        )
-        _state.update {
-            it.copy(
-                backend = backend,
-                distro = distro,
-                envDiagnostics = diag,
-                launchPlan = plan
-            )
-        }
+        val plan = PiNativeBridge.buildLaunchPlan(backend, distro, diag, binds, link2Symlink, killOnExit)
+        val sizeMb = RootfsInstaller.calculateDirSizeBytes(File(diag.rootfsDir)) / (1024L * 1024L)
+        _state.update { it.copy(backend = backend, distro = distro, envDiagnostics = diag, launchPlan = plan, rootfsSizeMb = sizeMb) }
     }
 
     fun testLaunchPlanInTerminal() {
@@ -388,7 +769,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                 detail = "${_state.value.distro.label} · ${_state.value.envDiagnostics?.primaryAbi ?: "arm64"}",
                 badgeText = if (plan.usedNativeRust) "✔ rust jni" else "✔ plan listo",
                 badgeKind = if (plan.warnings.isEmpty()) BadgeKind.OK else BadgeKind.INFO,
-                duration = "0.02s",
+                duration = "0.01s",
                 rawOutput = buildString {
                     appendLine(cmd)
                     if (plan.warnings.isNotEmpty()) {
@@ -401,61 +782,84 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             )
         )
         PiSoundSynth.chime()
-        showToast("plan de arranque generado en terminal", "▶")
     }
 
-    fun installAlpineRootfs() {
+    fun installDistroRootfs(distro: LinuxDistro = _state.value.distro) {
         if (_state.value.rootfsBusy) return
-        val diag = _state.value.envDiagnostics ?: AndroidLinuxEnv.inspect(getApplication(), LinuxDistro.ALPINE_321)
-        val targetDistro = LinuxDistro.ALPINE_321
-        val targetDir = java.io.File(getApplication<Application>().filesDir, "rootfs/${targetDistro.key}")
-        prefs.saveDistro(targetDistro)
-        _state.update { it.copy(distro = targetDistro, rootfsBusy = true, rootfsStatus = "iniciando descarga de Alpine 3.21…") }
+        val diag = _state.value.envDiagnostics ?: AndroidLinuxEnv.inspect(getApplication(), distro)
+        val targetDir = File(getApplication<Application>().filesDir, "rootfs/${distro.key}")
+        prefs.saveDistro(distro)
+        _state.update { it.copy(distro = distro, rootfsBusy = true, rootfsStatus = "iniciando ${distro.label}…") }
+        PiBackgroundService.updateStatus(getApplication(), "Instalando ${distro.key}…")
         viewModelScope.launch {
-            val result = com.example.engine.RootfsInstaller.installAlpineFromOfficialCdn(
-                context = getApplication(),
-                primaryAbi = diag.primaryAbi,
-                targetDir = targetDir
-            ) { msg ->
+            val res = RootfsInstaller.installDistroFromOfficialCdn(getApplication(), distro, diag.primaryAbi, targetDir) { msg ->
                 _state.update { it.copy(rootfsStatus = msg) }
             }
-            val nextDiag = AndroidLinuxEnv.inspect(getApplication(), targetDistro)
-            rebuildLaunchPlan(distro = targetDistro, diag = nextDiag)
-            _state.update { it.copy(rootfsBusy = false, rootfsStatus = result.message) }
-            if (result.ok) {
+            val nextDiag = AndroidLinuxEnv.inspect(getApplication(), distro)
+            rebuildLaunchPlan(distro = distro, diag = nextDiag)
+            _state.update { it.copy(rootfsBusy = false, rootfsStatus = res.message) }
+            syncBgServiceIdle()
+            if (res.ok) {
                 PiSoundSynth.chime()
-                showToast("Alpine 3.21 listo (${result.filesExtracted} entradas)", "✔")
+                showToast("${distro.key} listo (${res.filesExtracted} entradas)", "✔")
             } else {
                 PiSoundSynth.err()
-                showToast(result.message, "✖", isError = true)
+                showToast(res.message, "✖", isError = true)
             }
         }
     }
 
-    fun installRootfsFromUri(uri: android.net.Uri, displayName: String) {
+    fun installAlpineRootfs() = installDistroRootfs(LinuxDistro.ALPINE_321)
+
+    fun installRootfsFromUri(uri: Uri, displayName: String) {
         if (_state.value.rootfsBusy) return
         val targetDistro = _state.value.distro
-        val targetDir = java.io.File(getApplication<Application>().filesDir, "rootfs/${targetDistro.key}")
+        val targetDir = File(getApplication<Application>().filesDir, "rootfs/${targetDistro.key}")
         _state.update { it.copy(rootfsBusy = true, rootfsStatus = "leyendo $displayName…") }
+        PiBackgroundService.updateStatus(getApplication(), "Extrayendo $displayName…")
         viewModelScope.launch {
-            val result = com.example.engine.RootfsInstaller.installFromUri(
-                context = getApplication(),
-                uri = uri,
-                displayName = displayName,
-                targetDir = targetDir
-            ) { msg ->
+            val res = RootfsInstaller.installFromUri(getApplication(), uri, displayName, targetDir) { msg ->
                 _state.update { it.copy(rootfsStatus = msg) }
             }
             val nextDiag = AndroidLinuxEnv.inspect(getApplication(), targetDistro)
             rebuildLaunchPlan(distro = targetDistro, diag = nextDiag)
-            _state.update { it.copy(rootfsBusy = false, rootfsStatus = result.message) }
-            if (result.ok) {
+            _state.update { it.copy(rootfsBusy = false, rootfsStatus = res.message) }
+            syncBgServiceIdle()
+            if (res.ok) {
                 PiSoundSynth.chime()
-                showToast("rootfs ${targetDistro.key} instalado (${result.filesExtracted})", "✔")
+                showToast("rootfs ${targetDistro.key} instalado (${res.filesExtracted})", "✔")
             } else {
                 PiSoundSynth.err()
-                showToast(result.message, "✖", isError = true)
+                showToast(res.message, "✖", isError = true)
             }
+        }
+    }
+
+    fun deleteInstalledRootfs() {
+        if (_state.value.rootfsBusy) return
+        val distro = _state.value.distro
+        val targetDir = File(getApplication<Application>().filesDir, "rootfs/${distro.key}")
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) { RootfsInstaller.deleteRootfs(targetDir) }
+            val nextDiag = AndroidLinuxEnv.inspect(getApplication(), distro)
+            rebuildLaunchPlan(distro = distro, diag = nextDiag)
+            _state.update { it.copy(rootfsStatus = if (ok) "rootfs ${distro.key} eliminado" else "no se pudo eliminar") }
+            showToast(if (ok) "rootfs ${distro.key} eliminado" else "error eliminando rootfs", if (ok) "⌫" else "✖", isError = !ok)
+        }
+    }
+
+    fun bootstrapRootfsPackages() {
+        val diag = _state.value.envDiagnostics ?: return
+        if (!diag.rootfsInstalled) {
+            showToast("instala primero un rootfs Linux", "⚠", isWarning = true)
+            return
+        }
+        val cmd = RootfsInstaller.bootstrapPackagesCommand(_state.value.distro)
+        selectTab(PiTab.TERMINAL)
+        viewModelScope.launch {
+            runShellCommand(cmd, inRootfs = true)
+            val nextDiag = AndroidLinuxEnv.inspect(getApplication(), _state.value.distro)
+            rebuildLaunchPlan(diag = nextDiag)
         }
     }
 
@@ -464,38 +868,12 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         selectTab(PiTab.TERMINAL)
         viewModelScope.launch {
             val toolId = uid()
-            appendEntry(
-                TermEntry.ToolBlock(
-                    id = toolId,
-                    kind = ToolKind.BASH,
-                    icon = "$",
-                    name = "proot",
-                    detail = "libproot.so --version (W^X · API ${diag.sdkInt})",
-                    badgeText = "running",
-                    badgeKind = BadgeKind.RUN,
-                    rawOutput = "verificando binario en nativeLibraryDir…",
-                    isOpen = true
-                )
-            )
+            appendEntry(TermEntry.ToolBlock(toolId, ToolKind.BASH, "$", "proot", "libproot.so --version (W^X · API ${diag.sdkInt})", "running", BadgeKind.RUN, rawOutput = "verificando binario en nativeLibraryDir…", isOpen = true))
             val res = AndroidLinuxEnv.executeProotSelfCheck(diag)
-            _state.update { st ->
-                st.copy(
-                    entries = st.entries.map { entry ->
-                        if (entry is TermEntry.ToolBlock && entry.id == toolId) {
-                            entry.copy(
-                                badgeText = if (res.exitCode == 0) "✔ ok" else "✖ ${res.exitCode}",
-                                badgeKind = if (res.exitCode == 0) BadgeKind.OK else BadgeKind.ERR,
-                                duration = "${"%.2f".format(res.durationMs / 1000.0)}s",
-                                rawOutput = res.output,
-                                copyPayload = res.output
-                            )
-                        } else entry
-                    }
-                )
-            }
+            updateToolBlock(toolId, res.exitCode == 0, if (res.exitCode == 0) "✔ ok" else "✖ ${res.exitCode}", res.output, "", res.durationMs)
             if (res.exitCode == 0) {
                 PiSoundSynth.chime()
-                showToast("libproot.so respondió correctamente bajo W^X", "✔")
+                showToast("libproot.so operativo bajo W^X", "✔")
             } else {
                 PiSoundSynth.err()
                 showToast("libproot.so salió con código ${res.exitCode}", "⚠", isWarning = true)
@@ -504,7 +882,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // ---------------------------------------------------------
-    // Historial & Permisos
+    // Historial, permisos persistentes y bucle agente SSE
     // ---------------------------------------------------------
 
     fun historyUp() {
@@ -518,25 +896,21 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         val hist = _state.value.history
         if (hist.isEmpty()) return
         historyIndex = (historyIndex + 1).coerceAtMost(hist.size)
-        _state.update {
-            it.copy(promptText = if (historyIndex == hist.size) "" else hist[historyIndex])
-        }
+        _state.update { it.copy(promptText = if (historyIndex == hist.size) "" else hist[historyIndex]) }
     }
 
     fun resolvePermission(entryId: String, decision: PermDecision) {
-        val entry = _state.value.entries
-            .filterIsInstance<TermEntry.PermissionPrompt>()
-            .firstOrNull { it.id == entryId }
+        val entry = _state.value.entries.filterIsInstance<TermEntry.PermissionPrompt>().firstOrNull { it.id == entryId }
+        val nextAlways = if (decision == PermDecision.ALWAYS && entry != null) {
+            (_state.value.alwaysAllowedCommands + entry.command).also { prefs.saveAlwaysAllowed(it) }
+        } else _state.value.alwaysAllowedCommands
+
         _state.update { st ->
             st.copy(
                 entries = st.entries.map {
-                    if (it is TermEntry.PermissionPrompt && it.id == entryId) {
-                        it.copy(decision = decision)
-                    } else it
+                    if (it is TermEntry.PermissionPrompt && it.id == entryId) it.copy(decision = decision) else it
                 },
-                alwaysAllowedCommands = if (decision == PermDecision.ALWAYS && entry != null) {
-                    st.alwaysAllowedCommands + entry.command
-                } else st.alwaysAllowedCommands
+                alwaysAllowedCommands = nextAlways
             )
         }
         PiSoundSynth.tick()
@@ -555,60 +929,49 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
 
     fun hasPendingPermission(): Boolean = pendingPermId != null
 
-    // ---------------------------------------------------------
-    // Envío, comandos slash y streaming
-    // ---------------------------------------------------------
-
     fun submit(rawOverride: String? = null) {
+        val currentAtts = _state.value.attachments
         val text = (rawOverride ?: _state.value.promptText).trim()
-        if (text.isEmpty()) return
+        if (text.isEmpty() && currentAtts.isEmpty()) return
         if (_state.value.busy) {
             showToast("pi está trabajando — esc para interrumpir", "⚠", isWarning = true)
             return
         }
-
+        val displayMsg = if (currentAtts.isEmpty()) text else "$text\n[adjuntos: ${currentAtts.joinToString { it.displayName }}]".trim()
         _state.update { st ->
-            val nextHist = st.history + text
+            val nextHist = if (text.isNotEmpty()) st.history + text else st.history
             historyIndex = nextHist.size
-            st.copy(
-                promptText = "",
-                history = nextHist,
-                busy = true,
-                activeTab = PiTab.TERMINAL
-            )
+            st.copy(promptText = "", attachments = emptyList(), history = nextHist, busy = true, activeTab = PiTab.TERMINAL)
         }
-        appendEntry(TermEntry.UserMsg(id = uid(), text = text, time = nowTime()))
+        appendEntry(TermEntry.UserMsg(id = uid(), text = displayMsg, time = nowTime()))
         PiSoundSynth.send()
 
         activeJob = viewModelScope.launch {
             try {
-                if (text.startsWith("/")) {
-                    handleSlashCommand(text)
-                } else {
-                    handleFreePrompt(text)
+                if (text.startsWith("/") && currentAtts.isEmpty()) handleSlashCommand(text)
+                else {
+                    PiBackgroundService.updateStatus(getApplication(), "Agente Pi (${_state.value.activeModel})…")
+                    handleRealAgentTurn(text.ifBlank { "Analiza los archivos/imágenes adjuntos." }, currentAtts)
                 }
             } finally {
                 pendingPermId = null
                 pendingPermDeferred = null
                 _state.update { it.copy(busy = false) }
+                syncBgServiceIdle()
             }
         }
     }
 
     fun interrupt() {
         if (!_state.value.busy) return
+        agentClient.cancelActiveCall()
         activeJob?.cancel()
         activeJob = null
         pendingPermId = null
         pendingPermDeferred = null
-        appendEntry(
-            TermEntry.SysMsg(
-                id = uid(),
-                text = "⏹ generación interrumpida — el contexto se conserva",
-                isError = true
-            )
-        )
+        appendEntry(TermEntry.SysMsg(uid(), "⏹ ejecución interrumpida — conexión cancelada", isError = true))
         _state.update { it.copy(busy = false) }
+        syncBgServiceIdle()
         PiSoundSynth.err()
     }
 
@@ -618,41 +981,41 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val prevEntries = _state.value.entries
+        val prevConv = conversationHistory.toList()
         val prevIn = _state.value.tokIn
         val prevOut = _state.value.tokOut
         val prevCost = _state.value.costUsd
         val prevEx = _state.value.exchanges
-        val prevComp = _state.value.compacted
-        val rustLoaded = _state.value.envDiagnostics?.rustSoLoaded == true
+        val diag = _state.value.envDiagnostics
 
+        conversationHistory.clear()
+        sessionStore.deleteSession(_state.value.activeSessionId)
         _state.update {
             it.copy(
+                tokIn = 0,
+                tokOut = 0,
+                costUsd = 0.0,
+                exchanges = 0,
+                compacted = false,
                 entries = listOf(
                     TermEntry.Banner(
-                        engineStatus = if (rustLoaded) "Rust JNI" else "Kotlin Mirror"
+                        model = it.activeModel,
+                        engineStatus = if (diag?.rustSoLoaded == true) "Rust JNI + VT100 (16KB)" else "Kotlin Mirror"
                     )
-                )
+                ),
+                savedSessions = sessionStore.listSessions()
             )
         }
         PiSoundSynth.tick()
-        showToast(
-            text = "sesión limpiada",
-            icon = "✦",
-            actionLabel = "deshacer",
-            onAction = {
-                _state.update {
-                    it.copy(
-                        entries = prevEntries,
-                        tokIn = prevIn,
-                        tokOut = prevOut,
-                        costUsd = prevCost,
-                        exchanges = prevEx,
-                        compacted = prevComp
-                    )
-                }
-                showToast("sesión restaurada", "↺")
+        showToast("sesión limpiada", "✦", actionLabel = "deshacer") {
+            conversationHistory.clear()
+            conversationHistory.addAll(prevConv)
+            _state.update {
+                it.copy(entries = prevEntries, tokIn = prevIn, tokOut = prevOut, costUsd = prevCost, exchanges = prevEx)
             }
-        )
+            persistCurrentSession()
+            showToast("sesión restaurada", "↺")
+        }
     }
 
     fun compactSession() {
@@ -660,23 +1023,22 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             showToast("espera a que pi termine (esc interrumpe)", "⚠", isWarning = true)
             return
         }
-        val banner = _state.value.entries.firstOrNull { it is TermEntry.Banner }
-            ?: TermEntry.Banner()
-        val prevPct = _state.value.contextPercent
+        val result = PiNativeBridge.compactMessages(conversationHistory.map { it.role to it.content })
+        val summary = result.optString("summary", "sesión compactada")
+        val before = result.optInt("before_tokens", _state.value.tokIn + _state.value.tokOut)
+        val after = result.optInt("after_tokens", 0)
+        conversationHistory.clear()
+        conversationHistory.add(AgentConversationMessage("assistant", summary))
+        val banner = _state.value.entries.firstOrNull { it is TermEntry.Banner } ?: TermEntry.Banner()
         _state.update {
             it.copy(
                 compacted = true,
-                entries = listOf(
-                    banner,
-                    TermEntry.CompactNote(
-                        id = uid(),
-                        summary = "⧉ sesión compactada — mensajes previos → resumen: fix proot /sdcard android 14/15 · diff aplicado (+9 −2, +34) · 7/7 tests ✔ · contexto liberado al 24%"
-                    )
-                )
+                entries = listOf(banner, TermEntry.CompactNote(id = uid(), summary = "⧉ $summary ($before → $after tok)"))
             )
         }
+        persistCurrentSession()
         PiSoundSynth.ok()
-        showToast("contexto compactado — $prevPct% → ${_state.value.contextPercent}%", "⧉")
+        showToast("contexto compactado ($before → $after tok)", "⧉")
     }
 
     private suspend fun handleSlashCommand(raw: String) {
@@ -689,441 +1051,279 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                 appendEntry(TermEntry.HelpCard(id = uid(), commands = PI_COMMANDS))
                 PiSoundSynth.ok()
             }
-
+            "/provider" -> setProviderDialogOpen(true)
+            "/sessions" -> setSessionsDialogOpen(true)
+            "/mcp" -> setMcpDialogOpen(true)
+            "/pty" -> {
+                selectTab(PiTab.PTY)
+                if (!ptyState.value.running) {
+                    val mode = if (_state.value.envDiagnostics?.rootfsInstalled == true) PtyMode.PROOT_LINUX else PtyMode.ANDROID_SH
+                    startPty(mode)
+                }
+            }
             "/theme" -> {
-                if (arg.isBlank()) {
+                val target = if (arg.isBlank()) null else PiThemeId.fromQuery(arg)
+                if (target != null) applyTheme(target)
+                else {
                     val names = PiThemeId.entries.joinToString(" · ") { it.label.lowercase() }
-                    appendEntry(
-                        TermEntry.SysMsg(
-                            id = uid(),
-                            text = "temas: $names — uso: /theme ámbar"
-                        )
-                    )
-                } else {
-                    val target = PiThemeId.fromQuery(arg)
-                    if (target != null) {
-                        applyTheme(target)
-                        streamAgentMarkdown(
-                            "Tema **${target.label.lowercase()}** aplicado a toda la TUI — tokens, ANSI-16 y efectos actualizados. Exportable desde la consola de diseño."
-                        )
-                    } else {
-                        appendEntry(
-                            TermEntry.SysMsg(
-                                id = uid(),
-                                text = "tema «$arg» no existe — prueba /theme sin argumentos",
-                                isError = true
-                            )
-                        )
-                        PiSoundSynth.err()
-                    }
+                    appendEntry(TermEntry.SysMsg(uid(), "temas: $names — uso: /theme ámbar"))
                 }
             }
-
-            "/model" -> {
-                cycleModel()
-                streamAgentMarkdown(
-                    "Modelo activo: **${_state.value.activeModel}** — el cambio se refleja en la barra de estado."
-                )
+            "/backend" -> when (arg.lowercase()) {
+                "proot" -> selectBackend(LinuxBackend.PROOT)
+                "chroot" -> selectBackend(LinuxBackend.CHROOT)
+                else -> appendEntry(TermEntry.SysMsg(uid(), "uso: /backend proot | /backend chroot"))
             }
-
-            "/backend" -> {
-                if (arg.isBlank()) {
-                    val diag = _state.value.envDiagnostics
-                    val rootNote = if (diag?.hasRoot == true) "root: ${diag.rootMethod}" else "root: no detectado"
-                    appendEntry(
-                        TermEntry.SysMsg(
-                            id = uid(),
-                            text = "backend actual: ${_state.value.backend.label} · $rootNote — uso: /backend proot | /backend chroot"
-                        )
-                    )
-                } else when (arg.lowercase()) {
-                    "proot" -> {
-                        selectBackend(LinuxBackend.PROOT)
-                        streamAgentMarkdown("Backend fijado en **PRoot (sin root)**. Listo para Android 15 con `PROOT_NO_SECCOMP=1` y bind resuelto a `/storage/self/primary`.")
-                    }
-                    "chroot" -> {
-                        if (_state.value.envDiagnostics?.hasRoot == true) {
-                            selectBackend(LinuxBackend.CHROOT)
-                            streamAgentMarkdown("Backend fijado en **CHRoot (root)**. Montará `/dev`, `/proc` y `/sys` nativamente sin overhead de ptrace.")
-                        } else {
-                            appendEntry(
-                                TermEntry.SysMsg(
-                                    id = uid(),
-                                    text = "chroot bloqueado: no se detectó su/Magisk/KernelSU en este dispositivo. Se mantiene proot.",
-                                    isError = true
-                                )
-                            )
-                            PiSoundSynth.err()
-                        }
-                    }
-                    else -> {
-                        appendEntry(TermEntry.SysMsg(uid(), "backend inválido: usa proot o chroot", isError = true))
-                        PiSoundSynth.err()
-                    }
-                }
-            }
-
             "/env" -> {
                 val diag = AndroidLinuxEnv.inspect(getApplication(), _state.value.distro)
                 rebuildLaunchPlan(diag = diag)
+                val spec = PiPricing.specFor(_state.value.providerConfig.provider, _state.value.activeModel)
                 val body = buildString {
                     appendLine("Android: ${diag.androidRelease} (API ${diag.sdkInt})")
-                    appendLine("ABI primaria: ${diag.primaryAbi} · [${diag.supportedAbis.joinToString(", ")}]")
-                    appendLine("Tamaño de página: ${diag.pageSizeBytes} bytes (16KB ready: ${if (diag.is16KbReady) "sí" else "no"})")
-                    appendLine("Motor nativo: ${PiNativeBridge.engineLabel}")
+                    appendLine("ABI: ${diag.primaryAbi} · página ${diag.pageSizeBytes}B (16KB: ${diag.is16KbReady})")
+                    appendLine("Motor: ${PiNativeBridge.engineLabel} · VT100/xterm-256color")
+                    appendLine("libproot.so: ${diag.prootBinaryPresent} · libproot_loader.so: ${diag.loaderBinaryPresent}")
                     appendLine("Root: ${if (diag.hasRoot) "✔ ${diag.rootMethod}" else "✖ no detectado"}")
-                    appendLine("libproot.so: ${if (diag.prootBinaryPresent) "presente" else "pendiente en jniLibs"}")
-                    appendLine("rootfs ${_state.value.distro.key}: ${if (diag.rootfsInstalled) "instalado" else "pendiente de extracción"}")
-                    appendLine("nativeLibraryDir: ${diag.nativeLibDir}")
+                    appendLine("Rootfs ${_state.value.distro.key}: ${if (diag.rootfsInstalled) "✔ instalado" else "pendiente"}")
+                    appendLine("Proveedor LLM: ${_state.value.providerConfig.provider.label} (${_state.value.activeModel} · ctx ${PiPricing.formatWindowLabel(spec.contextWindowTokens)})")
+                    appendLine("MCP tools: ${_state.value.mcpTools.size} · Skills activas: ${_state.value.skills.count { it.enabled }}")
+                    appendLine("Workspace: ${diag.workspaceDir}")
                 }
-                appendEntry(
-                    TermEntry.ToolBlock(
-                        id = uid(),
-                        kind = ToolKind.READ,
-                        icon = "◫",
-                        name = "env",
-                        detail = "diagnóstico android 15 arm64",
-                        badgeText = if (diag.hasRoot) "✔ root" else "ℹ sin root",
-                        badgeKind = if (diag.hasRoot) BadgeKind.OK else BadgeKind.INFO,
-                        duration = "0.01s",
-                        rawOutput = body.trimEnd(),
-                        copyPayload = body.trimEnd(),
-                        isOpen = true
-                    )
-                )
+                appendEntry(TermEntry.ToolBlock(uid(), ToolKind.READ, "◫", "env", "diagnóstico real", "✔ ok", BadgeKind.OK, "0.01s", rawOutput = body.trimEnd(), copyPayload = body.trimEnd(), isOpen = true))
                 PiSoundSynth.ok()
             }
-
-            "/sh" -> {
-                if (arg.isBlank()) {
-                    appendEntry(TermEntry.SysMsg(uid(), "uso: /sh <comando> — ej: /sh uname -a", isError = true))
-                    PiSoundSynth.err()
-                    return
-                }
-                runRealShellFlow(arg)
+            "/git" -> {
+                val sub = arg.ifBlank { "status -sb" }
+                val useRootfs = _state.value.envDiagnostics?.rootfsInstalled == true
+                runShellCommand("git $sub", inRootfs = useRootfs)
             }
-
+            "/clone" -> {
+                if (arg.isBlank() || (!arg.startsWith("https://") && !arg.startsWith("git@"))) {
+                    appendEntry(TermEntry.SysMsg(uid(), "uso: /clone https://github.com/usuario/repo.git", isError = true))
+                } else {
+                    val useRootfs = _state.value.envDiagnostics?.rootfsInstalled == true
+                    val safeUrl = arg.replace("'", "'\"'\"'")
+                    runShellCommand("git clone '$safeUrl'", inRootfs = useRootfs)
+                }
+            }
+            "/sh" -> {
+                if (arg.isBlank()) appendEntry(TermEntry.SysMsg(uid(), "uso: /sh <comando>", isError = true))
+                else runShellCommand(arg, inRootfs = false)
+            }
+            "/linux" -> {
+                if (arg.isBlank()) appendEntry(TermEntry.SysMsg(uid(), "uso: /linux <comando>", isError = true))
+                else runShellCommand(arg, inRootfs = true)
+            }
+            "/ls" -> {
+                val rel = arg.ifBlank { "." }
+                runLocalWorkspaceTool(JSONObject().put("tool", "list_files").put("path", rel), "ls", rel)
+            }
+            "/read" -> {
+                if (arg.isBlank()) appendEntry(TermEntry.SysMsg(uid(), "uso: /read <archivo>", isError = true))
+                else runLocalWorkspaceTool(JSONObject().put("tool", "read_file").put("path", arg), "read", arg)
+            }
             "/compact" -> compactSession()
-
+            "/undo" -> revertLastCheckpoint()
             "/clear" -> clearSession()
-
             "/cost" -> {
                 val st = _state.value
-                val inCost = st.tokIn * 0.00001
-                val outCost = st.tokOut * 0.0000076
+                val spec = PiPricing.specFor(st.providerConfig.provider, st.activeModel)
                 appendEntry(
                     TermEntry.CostCard(
                         id = uid(),
                         rows = listOf(
-                            CostRow("lectura de contexto", "↑ ${"%.1f".format(st.tokIn / 1000.0)}k", "$${"%.3f".format(inCost)}"),
-                            CostRow("generación", "↓ ${"%.1f".format(st.tokOut / 1000.0)}k", "$${"%.3f".format(outCost)}"),
-                            CostRow("total sesión", "${"%.1f".format((st.tokIn + st.tokOut) / 1000.0)}k", "$${"%.3f".format(st.costUsd)}", isTotal = true)
+                            CostRow("tokens entrada", "↑ ${st.tokIn}", "$${"%.2f".format(spec.inputPerMillion)}/1M"),
+                            CostRow("tokens salida", "↓ ${st.tokOut}", "$${"%.2f".format(spec.outputPerMillion)}/1M"),
+                            CostRow("total sesión", "${st.tokIn + st.tokOut}", "$${"%.4f".format(st.costUsd)}", isTotal = true)
                         ),
-                        footer = "contexto: ${st.contextPercent}% de 128k · modelo ${st.activeModel}"
+                        footer = "${st.providerConfig.provider.label} · ${st.activeModel} · ctx ${PiPricing.formatWindowLabel(spec.contextWindowTokens)}"
                     )
                 )
-                PiSoundSynth.ok()
             }
-
             "/diff" -> {
-                val lastDiff = _state.value.entries
-                    .filterIsInstance<TermEntry.ToolBlock>()
-                    .lastOrNull { it.kind == ToolKind.EDIT }
-                if (lastDiff != null) {
-                    _state.update { st ->
-                        st.copy(entries = st.entries.map {
-                            if (it is TermEntry.ToolBlock && it.id == lastDiff.id) it.copy(isOpen = true) else it
-                        })
-                    }
-                    PiSoundSynth.ok()
-                    showToast("diff expandido: ${lastDiff.detail}", "⧉")
-                } else {
-                    appendEntry(TermEntry.SysMsg(uid(), "no hay diffs en esta sesión todavía", isError = true))
-                    PiSoundSynth.err()
-                }
+                val lastDiff = _state.value.entries.filterIsInstance<TermEntry.ToolBlock>().lastOrNull { it.diffLines.isNotEmpty() || it.kind == ToolKind.EDIT }
+                if (lastDiff != null) toggleToolOpen(lastDiff.id)
+                else appendEntry(TermEntry.SysMsg(uid(), "no hay diffs en esta sesión todavía", isError = true))
             }
-
-            else -> {
-                appendEntry(
-                    TermEntry.SysMsg(
-                        id = uid(),
-                        text = "comando desconocido: $cmd — escribe /help para ver la lista",
-                        isError = true
-                    )
-                )
-                PiSoundSynth.err()
-            }
+            else -> appendEntry(TermEntry.SysMsg(uid(), "comando desconocido: $cmd — usa /help", isError = true))
         }
     }
 
-    private suspend fun runRealShellFlow(command: String) {
+    private suspend fun runLocalWorkspaceTool(reqBase: JSONObject, name: String, detail: String) {
+        val diag = _state.value.envDiagnostics ?: return
+        val req = reqBase.put("base_dir", diag.workspaceDir)
+        val res = withContext(Dispatchers.IO) { PiNativeBridge.executeWorkspaceTool(req) }
+        val ok = res.optBoolean("ok", false)
+        val out = when {
+            !ok -> res.optString("error", "error")
+            name == "ls" -> {
+                val arr = res.optJSONArray("entries") ?: JSONArray()
+                (0 until arr.length()).joinToString("\n") { arr.getString(it) }.ifBlank { "(workspace vacío)" }
+            }
+            else -> res.optString("content", res.toString())
+        }
+        appendEntry(TermEntry.ToolBlock(uid(), ToolKind.READ, "◫", name, detail, if (ok) "✔ ok" else "✖ error", if (ok) BadgeKind.OK else BadgeKind.ERR, "0.01s", rawOutput = out, copyPayload = out, isOpen = true))
+    }
+
+    private suspend fun runShellCommand(command: String, inRootfs: Boolean) {
+        val diag = _state.value.envDiagnostics ?: return
+        if (inRootfs && !diag.rootfsInstalled) {
+            appendEntry(TermEntry.SysMsg(uid(), "rootfs no instalado todavía — ve a «entorno» e instala Alpine o Ubuntu", isError = true))
+            return
+        }
         val verdict = awaitPermission(command, isRealShell = true)
         if (verdict == PermDecision.DENY) {
-            streamAgentMarkdown("Entendido, no ejecuto `$command`.")
-            PiSoundSynth.err()
+            appendEntry(TermEntry.SysMsg(uid(), "comando cancelado por el usuario"))
             return
         }
         val toolId = uid()
-        appendEntry(
-            TermEntry.ToolBlock(
-                id = toolId,
-                kind = ToolKind.BASH,
-                icon = "$",
-                name = "sh",
-                detail = command,
-                badgeText = "running",
-                badgeKind = BadgeKind.RUN,
-                rawOutput = "ejecutando en workspace…",
-                isOpen = true
-            )
-        )
-        val workDir = _state.value.envDiagnostics?.workspaceDir ?: getApplication<Application>().filesDir.absolutePath
-        val result = AndroidLinuxEnv.executeShell(command, workDir)
-        _state.update { st ->
-            st.copy(
-                entries = st.entries.map { entry ->
-                    if (entry is TermEntry.ToolBlock && entry.id == toolId) {
-                        entry.copy(
-                            badgeText = if (result.exitCode == 0) "✔ ok" else "✖ ${result.exitCode}",
-                            badgeKind = if (result.exitCode == 0) BadgeKind.OK else BadgeKind.ERR,
-                            duration = "${"%.2f".format(result.durationMs / 1000.0)}s",
-                            rawOutput = result.output,
-                            copyPayload = result.output
-                        )
-                    } else entry
-                }
-            )
+        appendEntry(TermEntry.ToolBlock(toolId, ToolKind.BASH, "$", if (inRootfs) "linux" else "sh", command, "running", BadgeKind.RUN, rawOutput = "ejecutando…", isOpen = true))
+        val res = if (inRootfs && _state.value.launchPlan != null) {
+            AndroidLinuxEnv.executeInRootfs(_state.value.launchPlan!!, "cd '${diag.workspaceDir.replace("'", "'\"'\"'")}' 2>/dev/null || true; $command")
+        } else {
+            AndroidLinuxEnv.executeShell(command, diag.workspaceDir)
         }
-        if (result.exitCode == 0) PiSoundSynth.chime() else PiSoundSynth.err()
+        updateToolBlock(toolId, res.exitCode == 0, if (res.exitCode == 0) "✔ ok" else "✖ ${res.exitCode}", res.output, if (command.contains("diff") && res.exitCode == 0) res.output else "", res.durationMs)
+        if (res.exitCode == 0) PiSoundSynth.chime() else PiSoundSynth.err()
     }
 
-    private suspend fun handleFreePrompt(text: String) {
-        val q = normalizeText(text)
-        when {
-            Regex("(diff|explica|cambio|que hiciste)").containsMatchIn(q) -> {
-                val thinkId = appendThink("releyendo el diff aplicado…")
-                delay((650 / _state.value.fx.typingSpeed).toLong())
-                finishThink(thinkId, "diff analizado · 2 archivos · 0.6s")
-                streamAgentMarkdown(
-                    markdown = "El diff hace tres cosas, en este orden:\n" +
-                        "- **Resuelve la ruta real** — `resolve_android_path()` sigue el symlink antes de montar, así SELinux ve el destino verdadero y no un enlace.\n" +
-                        "- **Fallback Android 14/15** — con SDK ≥ 34 añade `--bind=/storage/self/primary=/sdcard`, la ruta que el sistema sí expone.\n" +
-                        "- **Fallo suave** — un bind sin permisos emite `warn!` y se omite; el arranque de la distro nunca se rompe por un montaje.\n" +
-                        "El comportamiento en Debian/proot clásico **no cambia**: las rutas que no son symlinks pasan tal cual.",
-                    meta = "⏱ 1.8s · ↑0.3k ↓1.1k · $0.009"
-                )
-                addUsage(300, 1100, 0.009)
-                PiSoundSynth.ok()
-            }
+    private suspend fun handleRealAgentTurn(userText: String, attachments: List<PiAttachment>) {
+        val cfg = _state.value.providerConfig
+        val apiKey = keyStore.loadApiKey(cfg.provider.key)
+        val diag = _state.value.envDiagnostics ?: AndroidLinuxEnv.inspect(getApplication(), _state.value.distro)
+        conversationHistory.add(AgentConversationMessage("user", userText))
+        persistCurrentSession()
 
-            Regex("(test|ejecuta|corre|pasa la suite)").containsMatchIn(q) -> {
-                runTestFlow()
-            }
+        val thinkId = uid()
+        appendEntry(TermEntry.ThinkLine(id = thinkId, label = "conectando (SSE) con ${cfg.provider.label}…", done = false))
+        val toolIdByCallId = mutableMapOf<String, String>()
+        val streamEntryId = mutableMapOf<String, String>()
 
-            q.contains("chroot") -> {
-                _state.update { it.copy(mode = PiMode.PLAN) }
-                val thinkId = appendThink("diseñando el modo chroot…")
-                delay((750 / _state.value.fx.typingSpeed).toLong())
-                finishThink(thinkId, "plan listo · 4 pasos · modo plan activado")
-                streamAgentMarkdown(
-                    markdown = "## plan: modo chroot (root requerido)\n" +
-                        "1. Añadir `enum Backend { Proot, Chroot }` a `launcher.rs` con detección automática de root.\n" +
-                        "2. En chroot, montar `/dev`, `/proc` y `/sys` con `mount --bind` real — sin traducción de syscalls.\n" +
-                        "3. Reutilizar `resolve_android_path()` para `/sdcard`; en chroot el bind es directo y más rápido.\n" +
-                        "4. Tests: `chroot_without_root_falls_back_to_proot` y `bind_sdcard_android14_and_15`.\n" +
-                        "He cambiado a **modo plan** — abre la pestaña `entorno` para elegir `proot` o `chroot`.",
-                    meta = "⏱ 2.4s · ↑0.5k ↓1.4k · $0.012"
-                )
-                addUsage(500, 1400, 0.012)
-                PiSoundSynth.ok()
-            }
-
-            q.contains("commit") -> {
-                val verdict = awaitPermission("git add -A && git commit -m \"fix(launcher): resolver binds de /sdcard en Android 14/15\"")
-                if (verdict == PermDecision.DENY) {
-                    streamAgentMarkdown("De acuerdo — dejo los cambios **sin commitear** en el working tree. Puedes revisarlos con `/diff`.")
-                    PiSoundSynth.err()
-                    return
+        val reply = agentClient.runAgentTurn(
+            config = cfg,
+            apiKey = apiKey,
+            history = conversationHistory.toList(),
+            attachments = attachments,
+            activeSkills = _state.value.skills.filter { it.enabled },
+            mcpTools = _state.value.mcpTools,
+            mcpServers = _state.value.mcpServers.filter { it.enabled },
+            mcpClient = mcpClient,
+            diag = diag,
+            backend = _state.value.backend,
+            distro = _state.value.distro,
+            launchPlan = _state.value.launchPlan,
+            checkpointStore = checkpointStore,
+            onEvent = { ev ->
+                when (ev) {
+                    is AgentLoopEvent.Status -> updateThink(thinkId, ev.label, false)
+                    is AgentLoopEvent.ToolStarted -> {
+                        val entryId = uid()
+                        toolIdByCallId[ev.callId] = entryId
+                        appendEntry(TermEntry.ToolBlock(entryId, ev.kind, if (ev.kind == ToolKind.BASH) "$" else if (ev.kind == ToolKind.EDIT) "✎" else "◫", ev.name, ev.detail, "running", BadgeKind.RUN, rawOutput = "ejecutando…", isOpen = false))
+                    }
+                    is AgentLoopEvent.ToolFinished -> {
+                        toolIdByCallId[ev.callId]?.let { entryId ->
+                            updateToolBlock(entryId, ev.ok, ev.summaryBadge, ev.output, ev.diffText, ev.durationMs)
+                        }
+                        if (ev.name == "write_file" || ev.name == "edit_file") {
+                            _state.update { it.copy(checkpointCount = checkpointStore.count()) }
+                        }
+                    }
+                    is AgentLoopEvent.AssistantStreamStart -> {
+                        val entryId = uid()
+                        streamEntryId[ev.streamId] = entryId
+                        appendEntry(TermEntry.AgentMsg(id = entryId, markdown = "", isStreaming = true))
+                    }
+                    is AgentLoopEvent.AssistantStreamUpdate -> {
+                        val entryId = streamEntryId[ev.streamId] ?: return@runAgentTurn
+                        _state.update { st ->
+                            st.copy(entries = st.entries.map {
+                                if (it is TermEntry.AgentMsg && it.id == entryId) it.copy(markdown = ev.markdown, isStreaming = true) else it
+                            })
+                        }
+                    }
+                    is AgentLoopEvent.AssistantStreamEnd -> {
+                        val entryId = streamEntryId[ev.streamId] ?: return@runAgentTurn
+                        _state.update { st ->
+                            st.copy(entries = st.entries.map {
+                                if (it is TermEntry.AgentMsg && it.id == entryId) it.copy(markdown = ev.markdown, isStreaming = false, meta = cfg.model) else it
+                            })
+                        }
+                    }
+                    is AgentLoopEvent.Usage -> {
+                        val addCost = PiPricing.calculateCostUsd(cfg.provider, cfg.model, ev.inputTokens, ev.outputTokens)
+                        _state.update { it.copy(tokIn = it.tokIn + ev.inputTokens, tokOut = it.tokOut + ev.outputTokens, costUsd = it.costUsd + addCost) }
+                    }
+                    is AgentLoopEvent.Error -> {
+                        updateThink(thinkId, "error en agente", true)
+                        appendEntry(TermEntry.SysMsg(uid(), ev.message, isError = true))
+                        PiSoundSynth.err()
+                    }
                 }
-                val toolId = uid()
-                appendEntry(
-                    TermEntry.ToolBlock(
-                        id = toolId,
-                        kind = ToolKind.BASH,
-                        icon = "$",
-                        name = "bash",
-                        detail = "git commit",
-                        badgeText = "running",
-                        badgeKind = BadgeKind.RUN,
-                        rawOutput = "staging…",
-                        isOpen = true
-                    )
-                )
-                delay((950 / _state.value.fx.typingSpeed).toLong())
-                _state.update { st ->
-                    st.copy(entries = st.entries.map {
-                        if (it is TermEntry.ToolBlock && it.id == toolId) {
-                            it.copy(
-                                badgeText = "✔ ok",
-                                badgeKind = BadgeKind.OK,
-                                duration = "0.28s",
-                                rawOutput = "[main 4f2a9c1] fix(launcher): resolver binds de /sdcard en Android 14/15\n 2 files changed, 43 insertions(+), 2 deletions(-)"
-                            )
-                        } else it
-                    })
-                }
-                streamAgentMarkdown("Commit **4f2a9c1** creado ✔ — working tree limpio. ¿Lo empujo a `origin/main`?")
-                addUsage(200, 400, 0.004)
-                PiSoundSynth.chime()
+            },
+            requestPermission = { cmd, isRealShell ->
+                if (_state.value.mode == PiMode.BUILD && !isRealShell) PermDecision.ALLOW
+                else awaitPermission(cmd, isRealShell = isRealShell)
             }
+        )
 
-            Regex("(hola|buenas|hey|hi)\\b").containsMatchIn(q) -> {
-                streamAgentMarkdown(
-                    "Hola. Estoy sobre `~/browknow/core` con el crate Rust `pi_engine` listo para compilar a `libpi_engine.so` (16KB ARM64). Prueba `/env`, `/sh uname -a`, «explica el diff» o `/help`."
-                )
-                addUsage(100, 300, 0.002)
-                PiSoundSynth.ok()
-            }
-
-            else -> {
-                val thinkId = appendThink("buscando contexto relevante…")
-                delay((580 / _state.value.fx.typingSpeed).toLong())
-                finishThink(thinkId, "contexto: rust/pi_engine · launcher · tests · 0.5s")
-                streamAgentMarkdown(
-                    markdown = "Sobre «**${text.take(80)}**»: tengo contexto del motor Rust (`rust/pi_engine/src/launcher.rs`), el puente JNI y la config Android 15.\n" +
-                        "Prueba con «explica el diff», «ejecuta los tests», «añade modo chroot», `/env` o `/sh uname -a`.",
-                    meta = "⏱ 1.1s · ↑0.2k ↓0.5k · $0.004"
-                )
-                addUsage(200, 500, 0.004)
-                PiSoundSynth.ok()
-            }
+        updateThink(thinkId, "${cfg.provider.label} · ${cfg.model}", true)
+        if (reply != null) {
+            conversationHistory.add(reply)
+            _state.update { it.copy(exchanges = it.exchanges + 1) }
+            persistCurrentSession()
+            PiSoundSynth.ok()
         }
     }
 
-    private suspend fun runTestFlow() {
-        val thinkId = appendThink("preparando la suite de tests…")
-        delay((600 / _state.value.fx.typingSpeed).toLong())
-        finishThink(thinkId, "listo para ejecutar · requiere permiso")
-        val verdict = awaitPermission("cargo test -p pi_engine --all-features")
-        if (verdict == PermDecision.DENY) {
-            streamAgentMarkdown("Entendido, no ejecuto nada. Puedo **revisar el código en seco** o explicarte cada test — tú decides.")
-            PiSoundSynth.err()
-            return
-        }
-        val toolId = uid()
-        appendEntry(
-            TermEntry.ToolBlock(
-                id = toolId,
-                kind = ToolKind.BASH,
-                icon = "$",
-                name = "bash",
-                detail = "cargo test -p pi_engine --all-features",
-                badgeText = "running",
-                badgeKind = BadgeKind.RUN,
-                rawOutput = "compiling pi_engine v0.9.4…",
-                isOpen = true
-            )
-        )
-        delay((1200 / _state.value.fx.typingSpeed).toLong())
+    private fun updateThink(id: String, label: String, done: Boolean) {
         _state.update { st ->
             st.copy(entries = st.entries.map {
-                if (it is TermEntry.ToolBlock && it.id == toolId) {
-                    it.copy(
-                        badgeText = "✔ 7/7",
-                        badgeKind = BadgeKind.OK,
-                        duration = "0.42s",
-                        rawOutput = TEST_OUTPUT_TEXT
-                    )
-                } else it
+                if (it is TermEntry.ThinkLine && it.id == id) it.copy(label = label, done = done) else it
             })
         }
-        PiSoundSynth.chime()
-        streamAgentMarkdown(
-            markdown = "**7/7 tests en verde** ✔ — el bind de `/sdcard` queda cubierto en Android 14/15 y el arranque clásico no cambia.\n" +
-                "- `PROOT_NO_SECCOMP=1` activo en SDK ≥ 35\n" +
-                "- fallback seguro a proot cuando chroot no tiene root",
-            meta = "⏱ 2.1s · ↑0.4k ↓0.9k · $0.008"
-        )
-        addUsage(400, 900, 0.008)
+    }
+
+    private fun updateToolBlock(id: String, ok: Boolean, badge: String, output: String, diffText: String, durationMs: Long) {
+        val diffLines = if (diffText.isNotBlank()) {
+            diffText.lines().map { line ->
+                when {
+                    line.startsWith("@@") -> DiffLine(DiffLineKind.HUNK, "@@", line)
+                    line.startsWith("+") -> DiffLine(DiffLineKind.ADD, "+", line.removePrefix("+").trimStart())
+                    line.startsWith("-") -> DiffLine(DiffLineKind.DEL, "−", line.removePrefix("-").trimStart())
+                    else -> DiffLine(DiffLineKind.CTX, " ", line)
+                }
+            }
+        } else emptyList()
+
+        _state.update { st ->
+            st.copy(entries = st.entries.map { entry ->
+                if (entry is TermEntry.ToolBlock && entry.id == id) {
+                    entry.copy(
+                        badgeText = badge,
+                        badgeKind = if (diffLines.isNotEmpty() && ok) BadgeKind.DIFF else if (ok) BadgeKind.OK else BadgeKind.ERR,
+                        duration = "${"%.2f".format(durationMs / 1000.0)}s",
+                        diffLines = diffLines,
+                        rawOutput = output,
+                        copyPayload = output,
+                        isOpen = !ok || diffLines.isNotEmpty() || entry.isOpen
+                    )
+                } else entry
+            })
+        }
     }
 
     private suspend fun awaitPermission(command: String, isRealShell: Boolean = false): PermDecision {
         if (command in _state.value.alwaysAllowedCommands) {
-            appendEntry(
-                TermEntry.PermissionPrompt(
-                    id = uid(),
-                    command = command,
-                    decision = PermDecision.ALWAYS,
-                    isRealShell = isRealShell
-                )
-            )
+            appendEntry(TermEntry.PermissionPrompt(uid(), command, PermDecision.ALWAYS, isRealShell))
             return PermDecision.ALWAYS
         }
         val id = uid()
         val deferred = CompletableDeferred<PermDecision>()
         pendingPermId = id
         pendingPermDeferred = deferred
-        appendEntry(
-            TermEntry.PermissionPrompt(
-                id = id,
-                command = command,
-                decision = PermDecision.PENDING,
-                isRealShell = isRealShell
-            )
-        )
+        appendEntry(TermEntry.PermissionPrompt(id, command, PermDecision.PENDING, isRealShell))
         return deferred.await()
-    }
-
-    private fun appendThink(label: String): String {
-        val id = uid()
-        appendEntry(TermEntry.ThinkLine(id = id, label = label, done = false))
-        return id
-    }
-
-    private fun finishThink(id: String, doneLabel: String) {
-        _state.update { st ->
-            st.copy(entries = st.entries.map {
-                if (it is TermEntry.ThinkLine && it.id == id) it.copy(label = doneLabel, done = true)
-                else it
-            })
-        }
-    }
-
-    private suspend fun streamAgentMarkdown(markdown: String, meta: String? = null) {
-        val id = uid()
-        appendEntry(TermEntry.AgentMsg(id = id, markdown = "", isStreaming = true))
-        val step = 3
-        val speed = _state.value.fx.typingSpeed.coerceIn(0.5f, 3.0f)
-        val delayMs = (16f / speed).toLong().coerceAtLeast(6L)
-        var i = 0
-        while (i < markdown.length) {
-            i = (i + step).coerceAtMost(markdown.length)
-            val slice = markdown.substring(0, i)
-            _state.update { st ->
-                st.copy(entries = st.entries.map {
-                    if (it is TermEntry.AgentMsg && it.id == id) it.copy(markdown = slice) else it
-                })
-            }
-            delay(delayMs)
-        }
-        _state.update { st ->
-            st.copy(entries = st.entries.map {
-                if (it is TermEntry.AgentMsg && it.id == id) {
-                    it.copy(markdown = markdown, meta = meta, isStreaming = false)
-                } else it
-            })
-        }
-    }
-
-    private fun addUsage(deltaIn: Int, deltaOut: Int, deltaCost: Double) {
-        _state.update {
-            it.copy(
-                tokIn = it.tokIn + deltaIn,
-                tokOut = it.tokOut + deltaOut,
-                costUsd = it.costUsd + deltaCost,
-                exchanges = it.exchanges + 1
-            )
-        }
     }
 
     private fun appendEntry(entry: TermEntry) {
@@ -1131,169 +1331,63 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun buildPaletteActions(): List<PaletteAction> {
-        val themeActions = PiThemeId.entries.map { id ->
-            PaletteAction(
-                id = "theme_${id.key}",
-                icon = "◉",
-                label = "Tema: ${id.label}",
-                hint = "tema",
-                onExecute = { applyTheme(id) }
-            )
+        val themes = PiThemeId.entries.map { id ->
+            PaletteAction("theme_${id.key}", "◉", "Tema: ${id.label}", "tema") { applyTheme(id) }
         }
-        return themeActions + listOf(
+        return listOf(
+            PaletteAction("open_provider", "⚙", "Configurar proveedor / API key", "byok") { setProviderDialogOpen(true) },
+            PaletteAction("open_sessions", "◫", "Sesiones & importar carpeta", "multi") { setSessionsDialogOpen(true) },
+            PaletteAction("open_mcp", "⚡", "MCP & Skills del agente", "tools") { setMcpDialogOpen(true) },
+            PaletteAction("open_pty", ">_", "Abrir Terminal VT100/xterm", "pty") { selectTab(PiTab.PTY) },
+            PaletteAction("open_env", "◫", "Entorno Linux (proot/chroot/.zst)", "rootfs") { selectTab(PiTab.ENTORNO) }
+        ) + themes + listOf(
             PaletteAction("export_json", "↓", "Exportar tema (JSON)", "compartir") { exportThemeJson() },
             PaletteAction("copy_css", "⧉", "Copiar variables CSS", "portapapeles") { copyCssVars() },
             PaletteAction("copy_ansi", "▦", "Copiar paleta ANSI-16", "portapapeles") { copyAnsi16() },
-            PaletteAction("open_env", "◫", "Abrir Entorno Linux (proot/chroot)", "android 15") { selectTab(PiTab.ENTORNO) },
             PaletteAction("open_console", "⚙", "Abrir Consola de Diseño", "crt/fx") { setConsoleSheetOpen(true) },
             PaletteAction("random", "⚄", "Aleatorizar diseño", "diseño") { randomizeDesign() },
             PaletteAction("reset", "↺", "Restablecer diseño", "diseño") { resetDesign() },
             PaletteAction("clear", "✦", "Limpiar sesión", "⌃L") { clearSession() },
-            PaletteAction("compact", "⧉", "Compactar contexto", "/compact") { compactSession() },
+            PaletteAction("compact", "⧉", "Compactar contexto (Rust)", "/compact") { compactSession() },
             PaletteAction("mode", "●", "Alternar modo plan / build", "modo") { toggleMode() },
-            PaletteAction(
-                "sound",
-                "♪",
-                if (_state.value.fx.sound) "Silenciar todo" else "Activar sonido",
-                "audio"
-            ) { toggleSound() },
+            PaletteAction("sound", "♪", if (_state.value.fx.sound) "Silenciar todo" else "Activar sonido", "audio") { toggleSound() },
             PaletteAction("help", "ℹ", "Ayuda de comandos", "/help") { submit("/help") },
-            PaletteAction("interrupt", "⏹", "Interrumpir generación", "esc") { interrupt() }
+            PaletteAction("interrupt", "⏹", "Interrumpir ejecución", "esc") { interrupt() }
         )
     }
 
-    private fun buildSeedEntries(rustLoaded: Boolean): List<TermEntry> = listOf(
-        TermEntry.Banner(
-            engineStatus = if (rustLoaded) "Rust JNI (libpi_engine.so)" else "Kotlin Mirror · listo para .so"
-        ),
-        TermEntry.UserMsg(
-            id = "seed_u1",
-            text = "el lanzador proot falla al montar /sdcard en Android 14/15. arréglalo y añade tests",
-            time = "14:02"
-        ),
-        TermEntry.ThinkLine(
-            id = "seed_th1",
-            label = "rastreó el launcher · 3 archivos relevantes · 1.2s",
-            done = true
-        ),
-        TermEntry.ToolBlock(
-            id = "seed_read",
-            kind = ToolKind.READ,
-            icon = "◫",
-            name = "read",
-            detail = "rust/pi_engine/src/launcher.rs",
-            badgeText = "✔ 214 líneas",
-            badgeKind = BadgeKind.OK,
-            duration = "0.3s",
-            codeLines = listOf(
-                CodeLine(41, "fn build_args(cfg: &Config) -> Vec<String> {"),
-                CodeLine(42, "    let mut args = vec![\"-r\".into(), cfg.rootfs.clone()];"),
-                CodeLine(43, "    for path in &cfg.binds {"),
-                CodeLine(44, "        args.push(format!(\"--bind={}\", path));"),
-                CodeLine(45, "    }"),
-                CodeLine(46, "    args.push(\"--kill-on-exit\".into());"),
-                CodeLine(47, "    args"),
-                CodeLine(48, "}")
+    private fun buildInitialEntries(
+        diag: LinuxEnvDiagnostics,
+        providerConfig: PiProviderConfig,
+        keyReady: Boolean,
+        loaded: PiSessionStore.LoadedSession?
+    ): List<TermEntry> {
+        val list = mutableListOf<TermEntry>(
+            TermEntry.Banner(
+                model = providerConfig.model,
+                engineStatus = if (diag.rustSoLoaded) "Rust JNI + VT100 (16KB)" else "Kotlin Mirror"
             ),
-            isOpen = false
-        ),
-        TermEntry.ToolBlock(
-            id = "seed_rg",
-            kind = ToolKind.BASH,
-            icon = "$",
-            name = "bash",
-            detail = "rg -n \"bind|sdcard\" src/launcher tests",
-            badgeText = "✔ 6 matches",
-            badgeKind = BadgeKind.OK,
-            duration = "0.1s",
-            rawOutput = "src/launcher/proot.rs\n  43: for path in &cfg.binds {\n  44: args.push(format!(\"--bind={}\", path));\nsrc/launcher/config.rs\n  18: pub binds: Vec<String>,\n  52: binds: vec![\"/sdcard\".into(), \"/dev\".into(), \"/proc\".into()],\ntests/proot_mount.rs\n   9: fn bind_sdcard() { /* sin cobertura android 14/15 */ }",
-            isOpen = false
-        ),
-        TermEntry.AgentMsg(
-            id = "seed_a1",
-            markdown = "Encontré el fallo: `build_args` monta `/sdcard` tal cual, pero en Android 14/15 ese path es un **symlink** y SELinux rechaza el bind sin resolver. Voy a resolver la ruta real, añadir el fallback a `/storage/self/primary` y cubrirlo con tests."
-        ),
-        TermEntry.ToolBlock(
-            id = "seed_edit1",
-            kind = ToolKind.EDIT,
-            icon = "✎",
-            name = "edit",
-            detail = "rust/pi_engine/src/launcher.rs",
-            badgeText = "+9 −2",
-            badgeKind = BadgeKind.DIFF,
-            duration = "aplicado",
-            diffLines = listOf(
-                DiffLine(DiffLineKind.HUNK, "@@", "@@ -41,8 +41,15 @@ fn build_args(cfg: &Config)"),
-                DiffLine(DiffLineKind.CTX, " ", "let mut args = vec![\"-r\".into(), cfg.rootfs.clone()];"),
-                DiffLine(DiffLineKind.DEL, "−", "for path in &cfg.binds {"),
-                DiffLine(DiffLineKind.DEL, "−", "    args.push(format!(\"--bind={}\", path));"),
-                DiffLine(DiffLineKind.DEL, "−", "}"),
-                DiffLine(DiffLineKind.ADD, "+", "for path in &cfg.binds {"),
-                DiffLine(DiffLineKind.ADD, "+", "    let real = resolve_android_path(path, cfg.sdk_int);"),
-                DiffLine(DiffLineKind.ADD, "+", "    args.push(format!(\"--bind={}={}\", real.display(), path));"),
-                DiffLine(DiffLineKind.ADD, "+", "}"),
-                DiffLine(DiffLineKind.ADD, "+", "if cfg.sdk_int >= 34 {"),
-                DiffLine(DiffLineKind.ADD, "+", "    args.push(\"--bind=/storage/self/primary=/sdcard\".into());"),
-                DiffLine(DiffLineKind.ADD, "+", "}"),
-                DiffLine(DiffLineKind.CTX, " ", "args.push(\"--kill-on-exit\".into());")
+            TermEntry.SysMsg(
+                id = "boot_status",
+                text = "nativo: libpi_engine.so=${diag.rustSoLoaded} · libproot.so=${diag.prootBinaryPresent} · rootfs=${diag.rootfsInstalled} · SSE + VT100 + MCP + zstd listos"
             ),
-            copyPayload = "@@ -41,8 +41,15 @@ fn build_args\n- args.push(format!(\"--bind={}\", path));\n+ let real = resolve_android_path(path, cfg.sdk_int);\n+ args.push(format!(\"--bind={}={}\", real.display(), path));\n+ args.push(\"--bind=/storage/self/primary=/sdcard\".into());",
-            isOpen = true
-        ),
-        TermEntry.ToolBlock(
-            id = "seed_edit2",
-            kind = ToolKind.EDIT,
-            icon = "✎",
-            name = "edit",
-            detail = "tests/proot_mount.rs",
-            badgeText = "+34 −0",
-            badgeKind = BadgeKind.DIFF,
-            duration = "aplicado",
-            codeLines = listOf(
-                CodeLine(12, "#[test]"),
-                CodeLine(13, "fn bind_sdcard_android14_and_15() {"),
-                CodeLine(14, "    let cfg = Config::android(35);"),
-                CodeLine(15, "    let args = build_args(&cfg);"),
-                CodeLine(16, "    assert!(args.contains(&\"--bind=/storage/self/primary=/sdcard\".into()));"),
-                CodeLine(17, "}")
-            ),
-            isOpen = false
-        ),
-        TermEntry.PermissionPrompt(
-            id = "seed_perm",
-            command = "cargo test -p pi_engine",
-            decision = PermDecision.ALLOW
-        ),
-        TermEntry.ToolBlock(
-            id = "seed_test",
-            kind = ToolKind.BASH,
-            icon = "$",
-            name = "bash",
-            detail = "cargo test -p pi_engine",
-            badgeText = "✔ 7/7",
-            badgeKind = BadgeKind.OK,
-            duration = "0.42s",
-            rawOutput = TEST_OUTPUT_TEXT,
-            isOpen = true
-        ),
-        TermEntry.AgentMsg(
-            id = "seed_a2",
-            markdown = "Listo. `/sdcard` ya monta en Android 14/15 ✔\n- `resolve_android_path()` resuelve symlinks antes del bind\n- fallback a `/storage/self/primary` cuando SDK ≥ 34\n- `PROOT_NO_SECCOMP=1` automático en Android 15 (API 35+)\n- **7/7 tests** en verde · sin regresiones\n¿Preparo el commit? `fix(launcher): resolver binds de /sdcard en Android 14/15`",
-            meta = "⏱ 12.4s · ↑1.2k ↓3.8k tokens · $0.041"
+            TermEntry.SysMsg(
+                id = "boot_provider",
+                text = if (keyReady) {
+                    "agente listo: ${providerConfig.provider.label} (${providerConfig.model}). Usa /mcp, /sessions, /git o /pty."
+                } else {
+                    "configura tu API key con /provider (o Ollama local) para usar el agente con SSE y tool calling. /pty, /sh, /ls, /read, /sessions y /env ya funcionan."
+                }
+            )
         )
-    )
-
-    companion object {
-        private const val TEST_OUTPUT_TEXT =
-            "   compiling pi_engine v0.9.4\n" +
-                "   running 7 tests\n" +
-                "test launcher::bind_sdcard_android14_and_15 ... ok\n" +
-                "test launcher::chroot_without_root_falls_back . ok\n" +
-                "test mounts::bind_dev_proc .................... ok\n" +
-                "test mounts::rootfs_debian_arm64 .............. ok\n" +
-                "test mounts::kill_on_exit ..................... ok\n" +
-                "test config::defaults_android15 ............... ok\n" +
-                "test config::page_size_16kb_elf ............... ok\n\n" +
-                "test result: ok. 7 passed; 0 failed · finished in 0.42s"
+        if (loaded != null && loaded.entries.isNotEmpty()) {
+            list.addAll(loaded.entries.takeLast(60))
+        } else if (loaded != null && loaded.messages.isNotEmpty()) {
+            loaded.messages.takeLast(12).forEachIndexed { idx, msg ->
+                if (msg.role == "user") list.add(TermEntry.UserMsg("hist_u_$idx", msg.content, "guard."))
+                else list.add(TermEntry.AgentMsg("hist_a_$idx", msg.content))
+            }
+        }
+        return list
     }
 }

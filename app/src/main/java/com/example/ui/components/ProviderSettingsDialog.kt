@@ -1,0 +1,361 @@
+package com.example.ui.components
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.example.engine.PiProvider
+import com.example.engine.PiProviderConfig
+import com.example.ui.theme.JetBrainsMonoFamily
+import com.example.ui.theme.PiTheme
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ProviderSettingsDialog(
+    initialConfig: PiProviderConfig,
+    hasStoredKeyFor: (PiProvider) -> Boolean,
+    onSave: (PiProviderConfig, String?) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = PiTheme.palette
+    var provider by remember(initialConfig) { mutableStateOf(initialConfig.provider) }
+    var model by remember(initialConfig) { mutableStateOf(initialConfig.model) }
+    var baseUrl by remember(initialConfig) { mutableStateOf(initialConfig.baseUrl) }
+    var useRootfs by remember(initialConfig) { mutableStateOf(initialConfig.executeShellInRootfs) }
+    var systemPrompt by remember(initialConfig) { mutableStateOf(initialConfig.customSystemPrompt) }
+    var apiKeyInput by remember(provider) { mutableStateOf("") }
+    var showKey by remember { mutableStateOf(false) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = 16.dp, vertical = 20.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(palette.overlay)
+                .border(1.dp, palette.pri.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "⚙ proveedor del agente pi",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                    color = palette.pri
+                )
+                Text(
+                    text = "✕",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 16.sp,
+                    color = palette.dim,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clickable(onClick = onDismiss)
+                        .padding(horizontal = 8.dp)
+                )
+            }
+            Text(
+                text = "Conecta tu propio proveedor (BYOK). Las claves se cifran en este dispositivo con Android Keystore (AES-256-GCM) y nunca se incluyen en el APK.",
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 10.5.sp,
+                lineHeight = 15.sp,
+                color = palette.dim
+            )
+
+            // Selector de proveedor
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                PiProvider.entries.forEach { p ->
+                    val selected = p == provider
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (selected) palette.pri.copy(alpha = 0.16f) else palette.bg1)
+                            .border(1.dp, if (selected) palette.pri else palette.border, RoundedCornerShape(8.dp))
+                            .clickable {
+                                provider = p
+                                model = p.defaultModel
+                                baseUrl = p.defaultBaseUrl
+                            }
+                            .testTag("provider_chip_${p.key}")
+                            .padding(horizontal = 10.dp, vertical = 7.dp)
+                    ) {
+                        Text(
+                            text = p.label,
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 11.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                            color = if (selected) palette.pri else palette.dim
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(color = palette.border)
+
+            PhosphorField(
+                label = "modelo",
+                value = model,
+                placeholder = provider.defaultModel,
+                onValueChange = { model = it }
+            )
+            PhosphorField(
+                label = "endpoint url",
+                value = baseUrl,
+                placeholder = provider.defaultBaseUrl,
+                onValueChange = { baseUrl = it }
+            )
+
+            // API Key (cifrada con Android Keystore)
+            val alreadySaved = hasStoredKeyFor(provider)
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (provider.requiresKey) "api key (obligatoria)" else "api key (opcional)",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 10.5.sp,
+                        color = palette.dim
+                    )
+                    Text(
+                        text = if (alreadySaved) "✔ guardada en keystore" else "sin guardar",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 10.sp,
+                        color = if (alreadySaved) palette.accents.green else palette.faint
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(palette.bg0)
+                        .border(1.dp, palette.border, RoundedCornerShape(9.dp))
+                        .padding(horizontal = 10.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    BasicTextField(
+                        value = apiKeyInput,
+                        onValueChange = { apiKeyInput = it },
+                        singleLine = true,
+                        visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
+                        textStyle = TextStyle(
+                            color = palette.priBright,
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 12.sp
+                        ),
+                        cursorBrush = SolidColor(palette.pri),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("provider_api_key_input"),
+                        decorationBox = { inner ->
+                            if (apiKeyInput.isEmpty()) {
+                                Text(
+                                    text = if (alreadySaved) "•••••• (deja vacío para conservar)" else "pega tu clave aquí",
+                                    color = palette.faint,
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 11.5.sp
+                                )
+                            }
+                            inner()
+                        }
+                    )
+                    Text(
+                        text = if (showKey) "ocultar" else "ver",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 10.5.sp,
+                        color = palette.pri,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clickable { showKey = !showKey }
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                    )
+                }
+            }
+
+            PhosphorField(
+                label = "instrucciones extra de sistema (opcional)",
+                value = systemPrompt,
+                placeholder = "ej: prioriza código Rust sin dependencias",
+                singleLine = false,
+                onValueChange = { systemPrompt = it }
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .clickable { useRootfs = !useRootfs },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "ejecutar run_shell en rootfs Linux (proot/chroot)",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 11.sp,
+                    color = palette.dim,
+                    modifier = Modifier.weight(1f)
+                )
+                Switch(
+                    checked = useRootfs,
+                    onCheckedChange = { useRootfs = it },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = palette.pri,
+                        checkedTrackColor = palette.pri.copy(alpha = 0.25f)
+                    )
+                )
+            }
+
+            Spacer(Modifier.height(2.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(9.dp))
+                        .border(1.dp, palette.border, RoundedCornerShape(9.dp))
+                        .clickable(onClick = onDismiss)
+                        .padding(vertical = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("cancelar", fontFamily = JetBrainsMonoFamily, fontSize = 12.sp, color = palette.dim)
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(palette.pri)
+                        .clickable {
+                            onSave(
+                                PiProviderConfig(
+                                    provider = provider,
+                                    model = model.trim().ifBlank { provider.defaultModel },
+                                    baseUrl = baseUrl.trim().ifBlank { provider.defaultBaseUrl },
+                                    executeShellInRootfs = useRootfs,
+                                    customSystemPrompt = systemPrompt.trim()
+                                ),
+                                apiKeyInput.takeIf { it.isNotBlank() }
+                            )
+                        }
+                        .testTag("provider_save_button")
+                        .padding(vertical = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        "✔ guardar",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp,
+                        color = palette.bg0
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PhosphorField(
+    label: String,
+    value: String,
+    placeholder: String,
+    singleLine: Boolean = true,
+    onValueChange: (String) -> Unit
+) {
+    val palette = PiTheme.palette
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(label, fontFamily = JetBrainsMonoFamily, fontSize = 10.5.sp, color = palette.dim)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(9.dp))
+                .background(palette.bg0)
+                .border(1.dp, palette.border, RoundedCornerShape(9.dp))
+                .padding(horizontal = 10.dp, vertical = 9.dp)
+        ) {
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = singleLine,
+                maxLines = if (singleLine) 1 else 3,
+                textStyle = TextStyle(
+                    color = palette.priBright,
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 12.sp
+                ),
+                cursorBrush = SolidColor(palette.pri),
+                modifier = Modifier.fillMaxWidth(),
+                decorationBox = { inner ->
+                    if (value.isEmpty()) {
+                        Text(placeholder, color = palette.faint, fontFamily = JetBrainsMonoFamily, fontSize = 11.5.sp)
+                    }
+                    inner()
+                }
+            )
+        }
+    }
+}

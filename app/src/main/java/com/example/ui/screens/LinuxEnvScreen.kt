@@ -59,8 +59,10 @@ fun LinuxEnvScreen(
     onToggleKillOnExit: () -> Unit,
     onRefresh: () -> Unit,
     onTestInTerminal: () -> Unit,
-    onInstallAlpine: () -> Unit,
+    onInstallDistro: (LinuxDistro) -> Unit,
     onInstallFromUri: (Uri, String) -> Unit,
+    onDeleteRootfs: () -> Unit,
+    onBootstrapPackages: () -> Unit,
     onSelfCheckProot: () -> Unit,
     onCopy: (String, String) -> Unit
 ) {
@@ -149,7 +151,7 @@ fun LinuxEnvScreen(
                 )
                 DiagRow(
                     "rootfs ${state.distro.key}",
-                    if (diag.rootfsInstalled) "✔ instalado" else "pendiente de extracción",
+                    if (diag.rootfsInstalled) "✔ instalado (${state.rootfsSizeMb} MB)" else "pendiente de extracción",
                     if (diag.rootfsInstalled) palette.accents.green else palette.dim
                 )
                 HorizontalDivider(color = palette.border, modifier = Modifier.padding(vertical = 4.dp))
@@ -288,20 +290,46 @@ fun LinuxEnvScreen(
                         bg = palette.pri,
                         border = palette.pri,
                         tag = "env_install_alpine",
-                        onClick = { if (!state.rootfsBusy) onInstallAlpine() }
+                        onClick = { if (!state.rootfsBusy) onInstallDistro(LinuxDistro.ALPINE_321) }
                     )
                     PiActionChip(
-                        label = "◫ importar .tar.gz",
+                        label = if (state.rootfsBusy) "instalando…" else "↓ Ubuntu 24.04",
+                        fg = palette.pri,
+                        bg = palette.pri.copy(alpha = 0.12f),
+                        border = palette.priDim,
+                        tag = "env_install_ubuntu",
+                        onClick = { if (!state.rootfsBusy) onInstallDistro(LinuxDistro.DEBIAN_BOOKWORM) }
+                    )
+                    PiActionChip(
+                        label = "◫ importar .gz/.zst/.xz",
                         fg = palette.accents.cyan,
                         bg = Color.Transparent,
                         border = palette.accents.cyan.copy(alpha = 0.5f),
                         tag = "env_import_tarball",
                         onClick = {
                             if (!state.rootfsBusy) {
-                                tarballPicker.launch(arrayOf("application/gzip", "application/x-gzip", "application/x-tar", "application/octet-stream"))
+                                tarballPicker.launch(arrayOf("application/gzip", "application/x-gzip", "application/zstd", "application/x-xz", "application/x-tar", "application/octet-stream"))
                             }
                         }
                     )
+                    if (diag?.rootfsInstalled == true) {
+                        PiActionChip(
+                            label = "↓ paquetes dev (git/py/node)",
+                            fg = palette.pri,
+                            bg = palette.pri.copy(alpha = 0.12f),
+                            border = palette.priDim,
+                            tag = "env_bootstrap_pkgs",
+                            onClick = onBootstrapPackages
+                        )
+                        PiActionChip(
+                            label = "⌫ borrar rootfs",
+                            fg = palette.accents.red,
+                            bg = Color.Transparent,
+                            border = palette.accents.red.copy(alpha = 0.5f),
+                            tag = "env_delete_rootfs",
+                            onClick = onDeleteRootfs
+                        )
+                    }
                     PiActionChip(
                         label = "✔ probar libproot.so",
                         fg = palette.pri,
@@ -312,7 +340,7 @@ fun LinuxEnvScreen(
                     )
                 }
                 Text(
-                    text = "El extractor integrado en Kotlin evita fallos de GNU tar/mknod en Android sin root, convierte hardlinks de forma segura y escribe /etc/resolv.conf, /etc/hosts y /tmp automáticamente.",
+                    text = "Extractor integrado (.tar.gz, .tar.zst vía libzstd, .tar.xz vía XZ puro y .tar) en segundo plano con ForegroundService: evita fallos de GNU tar/mknod sin root, convierte hardlinks y configura /etc/resolv.conf, /etc/hosts y /tmp.",
                     fontFamily = JetBrainsMonoFamily,
                     fontSize = 10.sp,
                     lineHeight = 14.5.sp,

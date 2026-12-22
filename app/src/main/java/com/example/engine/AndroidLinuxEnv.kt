@@ -228,8 +228,14 @@ object AndroidLinuxEnv {
                 cmdArgs.add("-c")
                 cmdArgs.add(command)
             } else {
-                // chroot vía su -c
-                cmdArgs.addAll(plan.args)
+                // chroot vía su -c: sustituir --login por -c '<comando>' con escape seguro
+                val escaped = command.replace("'", "'\"'\"'")
+                if (plan.args.size >= 2 && plan.args[0] == "-c" && plan.args[1].endsWith("--login")) {
+                    cmdArgs.add("-c")
+                    cmdArgs.add(plan.args[1].removeSuffix("--login") + "-c '$escaped'")
+                } else {
+                    cmdArgs.addAll(plan.args)
+                }
             }
             val pb = ProcessBuilder(cmdArgs).redirectErrorStream(true)
             val env = pb.environment()

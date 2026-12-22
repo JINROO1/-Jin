@@ -59,4 +59,18 @@ class PiPreferences(context: Context) {
     fun saveDistro(distro: LinuxDistro) {
         prefs.edit().putString("distro", distro.key).apply()
     }
+
+    fun loadAlwaysAllowed(): Set<String> =
+        prefs.getStringSet("always_allowed_cmds", emptySet())?.toSet().orEmpty()
+
+    fun saveAlwaysAllowed(commands: Set<String>) {
+        prefs.edit().putStringSet("always_allowed_cmds", commands.toSet()).apply()
+    }
+
+    fun loadActiveSessionId(): String =
+        prefs.getString("active_session_id", "default")?.takeIf { it.isNotBlank() } ?: "default"
+
+    fun saveActiveSessionId(id: String) {
+        prefs.edit().putString("active_session_id", id).apply()
+    }
 }

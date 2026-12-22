@@ -1,6 +1,9 @@
 pub mod engine;
 pub mod json_mini;
 pub mod launcher;
+pub mod pty;
+pub mod session;
+pub mod workspace_tools;
 
 use std::ffi::{c_char, c_void, CStr, CString};
 
@@ -12,6 +15,7 @@ type JObject = *mut c_void;
 type JClass = JObject;
 type JString = JObject;
 type JBoolean = u8;
+type JInt = i32;
 type JniEnv = *mut *const *const c_void;
 
 const IDX_NEW_STRING_UTF: usize = 167;
@@ -90,4 +94,104 @@ pub unsafe extern "system" fn Java_com_example_engine_PiNativeBridge_nativeBuild
         Err(err) => format!(r#"{{"error":{}}}"#, json_mini::escape_json_str(&err)),
     };
     new_jstring(env, &output)
+}
+
+// ---------- PTY POSIX nativo ----------
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_example_engine_PiNativeBridge_nativePtySpawn(
+    env: JniEnv,
+    _class: JClass,
+    config_json: JString,
+) -> JString {
+    let Some(input) = read_jstring(env, config_json) else {
+        return new_jstring(env, r#"{"ok":false,"error":"invalid_input"}"#);
+    };
+    new_jstring(env, &pty::spawn_from_json(&input))
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_example_engine_PiNativeBridge_nativePtyRead(
+    env: JniEnv,
+    _class: JClass,
+    master_fd: JInt,
+    max_bytes: JInt,
+    timeout_ms: JInt,
+) -> JString {
+    new_jstring(
+        env,
+        &pty::read_chunk_json(master_fd, max_bytes.max(256) as usize, timeout_ms),
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_example_engine_PiNativeBridge_nativePtyWrite(
+    env: JniEnv,
+    _class: JClass,
+    master_fd: JInt,
+    data: JString,
+) -> JInt {
+    let Some(input) = read_jstring(env, data) else {
+        return -1;
+    };
+    pty::write_bytes(master_fd, &input)
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_example_engine_PiNativeBridge_nativePtyResize(
+    _env: JniEnv,
+    _class: JClass,
+    master_fd: JInt,
+    rows: JInt,
+    cols: JInt,
+) -> JBoolean {
+    if pty::resize_pty(master_fd, rows, cols) { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_example_engine_PiNativeBridge_nativePtyClose(
+    _env: JniEnv,
+    _class: JClass,
+    master_fd: JInt,
+    pid: JInt,
+) -> JInt {
+    pty::close_pty(master_fd, pid)
+}
+
+// ---------- Herramientas de workspace & compactación ----------
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_example_engine_PiNativeBridge_nativeExecuteTool(
+    env: JniEnv,
+    _class: JClass,
+    request_json: JString,
+) -> JString {
+    let Some(input) = read_jstring(env, request_json) else {
+        return new_jstring(env, r#"{"ok":false,"error":"invalid_input"}"#);
+    };
+    new_jstring(env, &workspace_tools::execute_tool_json(&input))
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_example_engine_PiNativeBridge_nativeEstimateTokens(
+    env: JniEnv,
+    _class: JClass,
+    text: JString,
+) -> JInt {
+    let Some(input) = read_jstring(env, text) else {
+        return 0;
+    };
+    session::estimate_tokens(&input).min(i32::MAX as u64) as JInt
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_example_engine_PiNativeBridge_nativeCompactSession(
+    env: JniEnv,
+    _class: JClass,
+    messages_json: JString,
+) -> JString {
+    let Some(input) = read_jstring(env, messages_json) else {
+        return new_jstring(env, r#"{"ok":false,"error":"invalid_input"}"#);
+    };
+    new_jstring(env, &session::compact_messages_json(&input))
 }

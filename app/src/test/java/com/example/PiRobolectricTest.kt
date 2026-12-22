@@ -1,0 +1,140 @@
+package com.example
+
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
+import com.example.engine.AgentConversationMessage
+import com.example.engine.AgentToolExchange
+import com.example.engine.BadgeKind
+import com.example.engine.DiffLine
+import com.example.engine.DiffLineKind
+import com.example.engine.PiCheckpointStore
+import com.example.engine.PiSessionStore
+import com.example.engine.PiSkillsStore
+import com.example.engine.TermEntry
+import com.example.engine.ToolKind
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.File
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class PiRobolectricTest {
+
+    private fun appContext(): Context = ApplicationProvider.getApplicationContext()
+
+    @Test
+    fun sessionStore_persistsToolExchanges_toolBlocks_rename_fork_export_delete() {
+        val store = PiSessionStore(appContext())
+        val sid = store.newSessionId()
+        val msgs = listOf(
+            AgentConversationMessage("user", "Revisa main.rs"),
+            AgentConversationMessage(
+                role = "assistant",
+                content = "Actualizado correctamente.",
+                toolExchanges = listOf(
+                    AgentToolExchange("edit_file", "{\"path\":\"main.rs\"}", "ok")
+                )
+            )
+        )
+        val entries = listOf(
+            TermEntry.UserMsg("u1", "Revisa main.rs", "12:00"),
+            TermEntry.ToolBlock(
+                id = "t1",
+                kind = ToolKind.EDIT,
+                icon = "✎",
+                name = "edit_file",
+                detail = "main.rs",
+                badgeText = "+1 −1",
+                badgeKind = BadgeKind.DIFF,
+                duration = "0.12s",
+                diffLines = listOf(
+                    DiffLine(DiffLineKind.DEL, "−", "old()"),
+                    DiffLine(DiffLineKind.ADD, "+", "new()")
+                ),
+                rawOutput = "-old()\n+new()"
+            ),
+            TermEntry.AgentMsg("a1", "Actualizado correctamente.", "claude-sonnet-4-5")
+        )
+
+        store.saveSession(sid, msgs, entries, tokIn = 500, tokOut = 120, costUsd = 0.0033)
+        val loaded = store.loadSession(sid)
+        assertNotNull(loaded)
+        assertEquals(2, loaded!!.messages.size)
+        assertEquals(1, loaded.messages[1].toolExchanges.size)
+        assertEquals("edit_file", loaded.messages[1].toolExchanges[0].name)
+        assertEquals(3, loaded.entries.size)
+        assertTrue(loaded.entries[1] is TermEntry.ToolBlock)
+
+        store.renameSession(sid, "Refactor core")
+        assertEquals("Refactor core", store.loadSession(sid)?.title)
+
+        val forkedId = store.forkSession("Refactor core", msgs.take(1), entries.take(1), 100, 0, 0.001)
+        assertEquals(1, store.loadSession(forkedId)?.messages?.size)
+        assertTrue(store.loadSession(forkedId)?.title?.contains("fork") == true)
+
+        val md = store.exportMarkdown(sid)
+        assertTrue(md.contains("# Refactor core"))
+        assertTrue(md.contains("edit_file"))
+
+        store.deleteSession(sid)
+        store.deleteSession(forkedId)
+        assertEquals(null, store.loadSession(sid))
+    }
+
+    @Test
+    fun checkpointStore_revertsModifiedAndNewlyCreatedFiles() {
+        val ctx = appContext()
+        val ws = File(ctx.cacheDir, "ws_cp_test").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        val store = PiCheckpointStore(ctx)
+        store.clearAll()
+
+        val existing = File(ws, "hello.txt").apply { writeText("v1") }
+        store.recordBeforeMutation(ws.absolutePath, "hello.txt", "edit_file")
+        existing.writeText("v2")
+
+        val brandNew = File(ws, "created.txt")
+        store.recordBeforeMutation(ws.absolutePath, "created.txt", "write_file")
+        brandNew.writeText("new-content")
+        assertEquals(2, store.count())
+
+        // Revertir primero el archivo nuevo -> debe eliminarse
+        val r1 = store.revertLast(ws.absolutePath)
+        assertTrue(r1.isSuccess)
+        assertFalse(brandNew.exists())
+
+        // Revertir luego el archivo modificado -> debe volver a v1
+        val r2 = store.revertLast(ws.absolutePath)
+        assertTrue(r2.isSuccess)
+        assertEquals("v1", existing.readText())
+        assertEquals(0, store.count())
+
+        // Bloquear path traversal
+        assertEquals(null, store.recordBeforeMutation(ws.absolutePath, "../escape.txt", "write_file"))
+    }
+
+    @Test
+    fun skillsStore_loadsDefaults_adds_toggles_andDeletes() {
+        val store = PiSkillsStore(appContext())
+        val initial = store.loadSkills()
+        assertTrue(initial.isNotEmpty())
+
+        val afterAdd = store.addSkill("Kotlin Pro", "Reglas Kotlin", "Usa corrutinas y Flow.")
+        val added = afterAdd.first { it.name == "Kotlin Pro" }
+        assertTrue(added.enabled)
+
+        val toggled = store.toggleSkill(added.id, false)
+        assertFalse(toggled.first { it.id == added.id }.enabled)
+
+        val deleted = store.deleteSkill(added.id)
+        assertFalse(deleted.any { it.id == added.id })
+    }
+}

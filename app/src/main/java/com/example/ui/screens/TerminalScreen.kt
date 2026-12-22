@@ -100,8 +100,16 @@ fun TerminalScreen(
     onCycleModel: () -> Unit,
     onOpenPalette: () -> Unit,
     onOpenConsole: () -> Unit,
+    onOpenSessions: () -> Unit,
+    onOpenMcp: () -> Unit,
+    onPickImage: () -> Unit,
+    onPickDocument: () -> Unit,
+    onRemoveAttachment: (String) -> Unit,
     onHistoryUp: () -> Unit,
     onHistoryDown: () -> Unit,
+    onForkFromEntry: (String) -> Unit,
+    onRegenerateLast: () -> Unit,
+    onRevertLastEdit: () -> Unit,
     showConsoleButton: Boolean,
     modifier: Modifier = Modifier
 ) {
@@ -188,6 +196,8 @@ fun TerminalScreen(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f).padding(horizontal = 4.dp)
             )
+            TerminalHeaderChip(label = "◫", tag = "btn_open_sessions", onClick = onOpenSessions)
+            TerminalHeaderChip(label = "⚡", tag = "btn_open_mcp", onClick = onOpenMcp)
             TerminalHeaderChip(label = "＋", tag = "btn_new_session", onClick = onClear)
             if (showConsoleButton) {
                 IconButton(
@@ -230,17 +240,24 @@ fun TerminalScreen(
                             .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        val lastAgentId = state.entries.lastOrNull { it is TermEntry.AgentMsg }?.id
                         items(state.entries, key = { it.id }) { entry ->
                             when (entry) {
                                 is TermEntry.Banner -> PiBannerView(entry)
                                 is TermEntry.UserMsg -> UserMessageRow(entry)
-                                is TermEntry.AgentMsg -> AgentMessageRow(entry)
+                                is TermEntry.AgentMsg -> AgentMessageRow(
+                                    entry = entry,
+                                    isLatest = entry.id == lastAgentId && !state.busy,
+                                    onFork = { onForkFromEntry(entry.id) },
+                                    onRegenerate = onRegenerateLast
+                                )
                                 is TermEntry.SysMsg -> SysMessageRow(entry)
                                 is TermEntry.ThinkLine -> ThinkLineRow(entry)
                                 is TermEntry.ToolBlock -> ToolBlockCard(
                                     entry = entry,
                                     onToggle = { onToggleTool(entry.id) },
-                                    onCopy = { payload -> onCopy("contenido", payload) }
+                                    onCopy = { payload -> onCopy("contenido", payload) },
+                                    onRevert = if (state.checkpointCount > 0) onRevertLastEdit else null
                                 )
                                 is TermEntry.PermissionPrompt -> PermissionCard(
                                     entry = entry,
@@ -292,12 +309,12 @@ fun TerminalScreen(
                         horizontalArrangement = Arrangement.spacedBy(7.dp)
                     ) {
                         val quickPrompts = listOf(
-                            "explica el diff",
-                            "ejecuta los tests",
-                            "añade modo chroot",
-                            "/env",
-                            "/sh uname -a",
-                            "/theme ámbar"
+                            "/provider",
+                            "/sessions",
+                            "/mcp",
+                            "/pty",
+                            "/git status",
+                            "/env"
                         )
                         quickPrompts.forEach { q ->
                             Box(
@@ -365,6 +382,46 @@ fun TerminalScreen(
                     }
                 }
 
+                // Chips de archivos/imágenes adjuntas
+                AnimatedVisibility(visible = state.attachments.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 10.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        state.attachments.forEach { att ->
+                            Row(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(palette.pri.copy(alpha = 0.12f))
+                                    .border(1.dp, palette.pri.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = (if (att.isImage) "▣ " else "◫ ") + att.displayName.take(18),
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 10.5.sp,
+                                    color = palette.priBright
+                                )
+                                Text(
+                                    text = "✕",
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 11.sp,
+                                    color = palette.accents.red,
+                                    modifier = Modifier
+                                        .clickable { onRemoveAttachment(att.id) }
+                                        .padding(horizontal = 2.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
                 // Zona de entrada (siempre visible por encima del teclado)
                 Row(
                     modifier = Modifier
@@ -374,10 +431,32 @@ fun TerminalScreen(
                         .clip(RoundedCornerShape(11.dp))
                         .background(palette.surface.copy(alpha = 0.78f))
                         .border(1.dp, palette.pri.copy(alpha = 0.36f), RoundedCornerShape(11.dp))
-                        .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                        .padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
+                    Text(
+                        text = "▣",
+                        color = palette.dim,
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 13.sp,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clickable(onClick = onPickImage)
+                            .testTag("attach_image_btn")
+                            .padding(horizontal = 5.dp, vertical = 4.dp)
+                    )
+                    Text(
+                        text = "◫",
+                        color = palette.dim,
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 13.sp,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clickable(onClick = onPickDocument)
+                            .testTag("attach_doc_btn")
+                            .padding(horizontal = 4.dp, vertical = 4.dp)
+                    )
                     Text(
                         text = "❯",
                         color = palette.pri,
@@ -627,7 +706,12 @@ private fun UserMessageRow(entry: TermEntry.UserMsg) {
 }
 
 @Composable
-private fun AgentMessageRow(entry: TermEntry.AgentMsg) {
+private fun AgentMessageRow(
+    entry: TermEntry.AgentMsg,
+    isLatest: Boolean = false,
+    onFork: () -> Unit = {},
+    onRegenerate: () -> Unit = {}
+) {
     val palette = PiTheme.palette
     Row(
         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
@@ -636,14 +720,45 @@ private fun AgentMessageRow(entry: TermEntry.AgentMsg) {
         Text("π", color = palette.pri, fontFamily = JetBrainsMonoFamily, fontWeight = FontWeight.Bold, fontSize = 14.sp)
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             RichMarkdownBlock(markdown = entry.markdown, isStreaming = entry.isStreaming)
-            if (!entry.meta.isNullOrBlank()) {
-                Text(
-                    text = entry.meta,
-                    fontFamily = JetBrainsMonoFamily,
-                    fontSize = 10.sp,
-                    color = palette.faint,
-                    modifier = Modifier.padding(top = 3.dp)
-                )
+            if (!entry.isStreaming) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.padding(top = 2.dp)
+                ) {
+                    if (!entry.meta.isNullOrBlank()) {
+                        Text(
+                            text = entry.meta,
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 10.sp,
+                            color = palette.faint
+                        )
+                    }
+                    Text(
+                        text = "⑂ fork",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 10.sp,
+                        color = palette.dim,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clickable(onClick = onFork)
+                            .testTag("agent_fork_btn")
+                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                    )
+                    if (isLatest) {
+                        Text(
+                            text = "↻ regenerar",
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 10.sp,
+                            color = palette.pri,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clickable(onClick = onRegenerate)
+                                .testTag("agent_regen_btn")
+                                .padding(horizontal = 4.dp, vertical = 2.dp)
+                        )
+                    }
+                }
             }
         }
     }

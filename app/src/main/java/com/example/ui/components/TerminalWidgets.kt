@@ -165,7 +165,8 @@ fun StatusBadge(
 fun ToolBlockCard(
     entry: TermEntry.ToolBlock,
     onToggle: () -> Unit,
-    onCopy: (String) -> Unit
+    onCopy: (String) -> Unit,
+    onRevert: (() -> Unit)? = null
 ) {
     val palette = PiTheme.palette
     val fx = PiTheme.fx
@@ -234,6 +235,18 @@ fun ToolBlockCard(
                             fontFamily = JetBrainsMonoFamily,
                             fontSize = 10.sp
                         )
+                    }
+                    if (onRevert != null && (entry.name == "edit_file" || entry.name == "write_file")) {
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clickable(onClick = onRevert)
+                                .testTag("tool_revert_${entry.name}")
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("↶", color = palette.accents.amber, fontFamily = JetBrainsMonoFamily, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                        }
                     }
                     if (entry.copyPayload != null) {
                         IconButton(

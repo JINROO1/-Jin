@@ -21,6 +21,7 @@ enum class PiThemeId(val key: String, val label: String) {
 
 enum class PiTab(val key: String, val label: String) {
     TERMINAL("terminal", "terminal"),
+    PTY("pty", "pty"),
     ENTORNO("entorno", "entorno"),
     TOKENS("tokens", "tokens"),
     COMPONENTES("componentes", "componentes"),
@@ -45,18 +46,18 @@ enum class LinuxDistro(
     val sizeEstimate: String
 ) {
     DEBIAN_BOOKWORM(
-        key = "debian",
-        label = "Debian 12 Bookworm (ARM64)",
+        key = "ubuntu",
+        label = "Ubuntu Base 24.04 LTS (ARM64/x86_64)",
         shell = "/bin/bash",
-        archiveHint = "debian-bookworm-arm64.tar.zst",
-        sizeEstimate = "~88 MB"
+        archiveHint = "ubuntu-base-24.04.5-base-arm64.tar.gz",
+        sizeEstimate = "~30 MB"
     ),
     ALPINE_321(
         key = "alpine",
-        label = "Alpine Linux 3.21 (ARM64)",
+        label = "Alpine Linux 3.21 (ARM64/x86_64)",
         shell = "/bin/sh",
-        archiveHint = "alpine-minirootfs-3.21-aarch64.tar.gz",
-        sizeEstimate = "~4.2 MB"
+        archiveHint = "alpine-minirootfs-3.21.3-aarch64.tar.gz",
+        sizeEstimate = "~3.6 MB"
     )
 }
 
@@ -283,6 +284,19 @@ data class PiUiState(
     val launchPlan: LaunchPlan? = null,
     val rootfsBusy: Boolean = false,
     val rootfsStatus: String = "",
+    val rootfsSizeMb: Long = 0L,
+    val checkpointCount: Int = 0,
+    val providerConfig: PiProviderConfig = PiProviderConfig(),
+    val providerKeyReady: Boolean = false,
+    val providerDialogOpen: Boolean = false,
+    val activeSessionId: String = "default",
+    val savedSessions: List<SavedSessionInfo> = emptyList(),
+    val sessionsDialogOpen: Boolean = false,
+    val mcpDialogOpen: Boolean = false,
+    val mcpServers: List<PiMcpServerConfig> = emptyList(),
+    val mcpTools: List<McpToolDef> = emptyList(),
+    val skills: List<PiSkillItem> = emptyList(),
+    val attachments: List<PiAttachment> = emptyList(),
     val paletteOpen: Boolean = false,
     val consoleSheetOpen: Boolean = false,
     val toasts: List<ToastMessage> = emptyList(),
@@ -290,21 +304,34 @@ data class PiUiState(
     val alwaysAllowedCommands: Set<String> = emptySet(),
     val unreadMessages: Boolean = false
 ) {
-    val activeModel: String get() = PI_MODELS[modelIndex % PI_MODELS.size]
+    val activeModel: String get() = providerConfig.model.ifBlank { PI_MODELS[modelIndex % PI_MODELS.size] }
     val contextPercent: Int
-        get() = (58 + exchanges * 3 - if (compacted) 34 else 0).coerceIn(12, 96)
+        get() = PiPricing.contextPercent(
+            providerConfig.provider,
+            activeModel,
+            (tokIn + tokOut - if (compacted) 4000 else 0).coerceAtLeast(0)
+        )
 }
 
-val PI_MODELS = listOf("sonnet-4.5", "opus-4.1", "gpt-5.2", "gemini-3-pro")
+val PI_MODELS = listOf("claude-sonnet-4-5", "gpt-4.1", "gemini-2.5-flash", "qwen2.5-coder:7b")
 
 val PI_COMMANDS = listOf(
-    SlashCommand("/theme", "cambia el tema (phosphor · ámbar · hielo · magenta · uv)", true),
-    SlashCommand("/model", "alterna el modelo activo"),
-    SlashCommand("/backend", "cambia entre proot y chroot (si hay root)", true),
-    SlashCommand("/env", "diagnostica Android 15, ABI, página 16KB y root"),
+    SlashCommand("/provider", "configura proveedor LLM y API key (Anthropic/OpenAI/Gemini/Ollama)"),
+    SlashCommand("/sessions", "gestiona múltiples sesiones, exportar .md e importar carpeta"),
+    SlashCommand("/mcp", "servidores MCP Streamable HTTP y skills del agente"),
+    SlashCommand("/pty", "abre la terminal interactiva VT100/xterm-256color"),
+    SlashCommand("/git", "ejecuta git en el workspace (status, diff, log, commit)", true),
+    SlashCommand("/clone", "clona un repositorio git dentro del workspace", true),
     SlashCommand("/sh", "ejecuta un comando real en sh del dispositivo", true),
-    SlashCommand("/compact", "compacta el contexto de la sesión"),
-    SlashCommand("/cost", "desglose de tokens y coste"),
+    SlashCommand("/linux", "ejecuta un comando dentro del rootfs Linux (proot/chroot)", true),
+    SlashCommand("/ls", "lista archivos en el workspace del agente", true),
+    SlashCommand("/read", "lee un archivo del workspace del agente", true),
+    SlashCommand("/backend", "cambia entre proot y chroot (si hay root)", true),
+    SlashCommand("/env", "diagnostica Android 15, ABI, página 16KB, root y .so"),
+    SlashCommand("/theme", "cambia el tema (phosphor · ámbar · hielo · magenta · uv)", true),
+    SlashCommand("/compact", "compacta el contexto real de la sesión usando Rust"),
+    SlashCommand("/undo", "revierte la última edición de archivo del agente (checkpoint)"),
+    SlashCommand("/cost", "desglose real de tokens y coste por modelo"),
     SlashCommand("/diff", "muestra el último diff aplicado"),
     SlashCommand("/clear", "limpia la sesión (deshacer disponible)"),
     SlashCommand("/help", "lista de comandos")
