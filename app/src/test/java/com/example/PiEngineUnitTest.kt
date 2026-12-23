@@ -439,4 +439,41 @@ class PiEngineUnitTest {
         assertTrue(item.commands.any { it.cmd == "/bansos-relay" })
         assertTrue(item.ui.widgets.first().actions.any { it.cmd == "/bansos-relay" && it.label == "relay" })
     }
+
+    @Test
+    fun workspaceProject_filterVisibleEntries_appliesLimitAndCompactSys() {
+        val banner = com.example.engine.TermEntry.Banner(model = "m", engineStatus = "ok")
+        val entries = listOf(
+            banner,
+            com.example.engine.TermEntry.UserMsg("u1", "hola 1", "10:00"),
+            com.example.engine.TermEntry.SysMsg("s1", "info sistema", isError = false),
+            com.example.engine.TermEntry.AgentMsg("a1", "resp 1"),
+            com.example.engine.TermEntry.SysMsg("s2", "error critico", isError = true),
+            com.example.engine.TermEntry.UserMsg("u2", "hola 2", "10:02"),
+            com.example.engine.TermEntry.AgentMsg("a2", "resp 2")
+        )
+
+        val limited = com.example.engine.WorkspaceProjectStore.filterVisibleEntries(
+            entries = entries,
+            maxVisibleMessages = 5,
+            compactSysMessages = true,
+            showAllOverride = false
+        )
+        // Banner preserved + 1 non-error SysMsg dropped leaving 5 items -> 0 hidden by limit, 1 sys hidden
+        assertEquals(6, limited.entries.size)
+        assertTrue(limited.entries.first() is com.example.engine.TermEntry.Banner)
+        assertEquals(1, limited.hiddenSysCount)
+        assertEquals(0, limited.hiddenByLimit)
+        assertTrue(limited.entries.any { it.id == "s2" })
+        assertTrue(limited.entries.none { it.id == "s1" })
+
+        val showAll = com.example.engine.WorkspaceProjectStore.filterVisibleEntries(
+            entries = entries,
+            maxVisibleMessages = 5,
+            compactSysMessages = true,
+            showAllOverride = true
+        )
+        assertEquals(entries.size, showAll.entries.size)
+        assertEquals(0, showAll.totalHidden)
+    }
 }

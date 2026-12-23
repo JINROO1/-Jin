@@ -118,7 +118,9 @@ class PiAgentClient(
         activeSkills: List<PiSkillItem>,
         mcpTools: List<McpToolDef>,
         extensionTools: List<PiExtensionToolDef>,
-        activeExtensions: List<PiExtensionItem>
+        activeExtensions: List<PiExtensionItem>,
+        projectName: String = "",
+        projectRules: String = ""
     ): String = buildString {
         appendLine("Eres pi, un agente de ingeniería de software que opera dentro de Android.")
         appendLine("Responde en español salvo que el usuario pida otro idioma, de forma directa y concisa.")
@@ -149,6 +151,12 @@ class PiAgentClient(
             extPrompts.forEach { ext ->
                 appendLine("- [${ext.name}]: ${ext.systemPrompt}")
             }
+        }
+        if (projectRules.isNotBlank()) {
+            appendLine()
+            val label = projectName.trim().ifBlank { "activo" }
+            appendLine("Reglas del proyecto ($label):")
+            appendLine(projectRules.trim())
         }
         if (config.customSystemPrompt.isNotBlank()) {
             appendLine()
@@ -316,6 +324,8 @@ class PiAgentClient(
         activeExtensions: List<PiExtensionItem> = emptyList(),
         extensionStore: PiExtensionStore? = null,
         allowSubagent: Boolean = true,
+        projectName: String = "",
+        projectRules: String = "",
         onEvent: suspend (AgentLoopEvent) -> Unit,
         requestPermission: suspend (command: String, isRealShell: Boolean) -> PermDecision,
         requestQuestion: suspend (question: String, options: List<String>) -> String = { _, _ -> "" }
@@ -331,7 +341,11 @@ class PiAgentClient(
         }
 
         val extTools = activeExtensions.flatMap { it.tools }
-        val systemPrompt = buildSystemPrompt(config, diag, backend, distro, activeSkills, mcpTools, extTools, activeExtensions)
+        val systemPrompt = buildSystemPrompt(
+            config, diag, backend, distro, activeSkills, mcpTools, extTools, activeExtensions,
+            projectName = projectName,
+            projectRules = projectRules
+        )
         val mcpMap = mcpTools.associateBy { it.exposedName }
         val extToolMap = extTools.associateBy { it.exposedName }
         val serverMap = mcpServers.associateBy { it.id }

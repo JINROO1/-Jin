@@ -159,7 +159,23 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             killOnExit = true
         )
 
-        val loadedSession = sessionStore.loadSession(activeSessionId)
+        val activeProjectId = activeProject.id
+        val candidateSessionId = activeProject.lastSessionId
+            .takeIf { it.isNotBlank() && sessionStore.loadSession(it)?.projectId == activeProjectId }
+            ?: sessionStore.listSessionsForProject(activeProjectId).firstOrNull()?.id
+            ?: activeSessionId.takeIf {
+                val loaded = sessionStore.loadSession(it)
+                loaded == null || loaded.projectId == activeProjectId
+            }
+            ?: sessionStore.newSessionId()
+        if (candidateSessionId != activeProject.lastSessionId) {
+            projectStore.setProjectLastSessionId(activeProjectId, candidateSessionId)
+        }
+        if (candidateSessionId != activeSessionId) {
+            prefs.saveActiveSessionId(candidateSessionId)
+        }
+
+        val loadedSession = sessionStore.loadSession(candidateSessionId)
         if (loadedSession != null) conversationHistory.addAll(loadedSession.messages)
 
         val seedEntries = buildInitialEntries(
@@ -181,10 +197,10 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                 checkpointCount = checkpointStore.count(),
                 providerConfig = savedProvider,
                 providerKeyReady = savedKeyReady,
-                activeSessionId = activeSessionId,
+                activeSessionId = candidateSessionId,
                 savedSessions = sessionStore.listSessions(),
-                workspaceProjects = projects,
-                activeProjectId = activeProject.id,
+                workspaceProjects = projectStore.listProjects(),
+                activeProjectId = activeProjectId,
                 mcpServers = savedServers,
                 extensions = savedExtensions,
                 extStatusPills = savedExtensions.filter { it.enabled }.flatMap { it.ui.statusPills },
@@ -279,8 +295,10 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             entries = st.entries,
             tokIn = st.tokIn,
             tokOut = st.tokOut,
-            costUsd = st.costUsd
+            costUsd = st.costUsd,
+            projectId = st.activeProjectId
         )
+        projectStore.setProjectLastSessionId(st.activeProjectId, st.activeSessionId)
         _state.update { it.copy(savedSessions = sessionStore.listSessions()) }
     }
 
@@ -313,35 +331,116 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun applyActiveProject(project: com.example.engine.WorkspaceProject, announce: Boolean) {
-        val projects = projectStore.listProjects()
-        val diag = AndroidLinuxEnv.inspect(getApplication(), _state.value.distro, project.path)
+    fun toggleShowAllChatEntries() {
+        _state.update { it.copy(showAllChatEntries = !it.showAllChatEntries) }
+        PiSoundSynth.tick()
+    }
+
+    private fun resolveProjectSessionId(project: com.example.engine.WorkspaceProject): String {
+        val savedLast = project.lastSessionId
+        if (savedLast.isNotBlank()) {
+            val loaded = sessionStore.loadSession(savedLast)
+            if (loaded != null && loaded.projectId == project.id) return savedLast
+        }
+        sessionStore.listSessionsForProject(project.id).firstOrNull()?.id?.let { return it }
+        return sessionStore.newSessionId()
+    }
+
+    private fun applyActiveProject(
+        project: com.example.engine.WorkspaceProject,
+        announce: Boolean,
+        persistOutgoing: Boolean = true
+    ) {
+        val prevState = _state.value
+        val switchedProject = project.id != prevState.activeProjectId
+        if (persistOutgoing && switchedProject && (conversationHistory.isNotEmpty() || prevState.entries.size > 1)) {
+            persistCurrentSession()
+        }
+
+        val diag = AndroidLinuxEnv.inspect(getApplication(), prevState.distro, project.path)
         val (exts, _) = extensionStore.scanWorkspaceExtensions(diag.workspaceDir)
+
+        val nextSessionId: String
+        val nextEntries: List<TermEntry>
+        val nextTokIn: Int
+        val nextTokOut: Int
+        val nextCost: Double
+        val nextExchanges: Int
+
+        if (switchedProject) {
+            nextSessionId = resolveProjectSessionId(project)
+            projectStore.setProjectLastSessionId(project.id, nextSessionId)
+            prefs.saveActiveSessionId(nextSessionId)
+            val loaded = sessionStore.loadSession(nextSessionId)
+            conversationHistory.clear()
+            if (loaded != null) conversationHistory.addAll(loaded.messages)
+            nextTokIn = loaded?.tokIn ?: 0
+            nextTokOut = loaded?.tokOut ?: 0
+            nextCost = loaded?.costUsd ?: 0.0
+            nextExchanges = loaded?.messages?.count { it.role == "assistant" } ?: 0
+            nextEntries = buildInitialEntries(diag, prevState.providerConfig, prevState.providerKeyReady, loaded)
+        } else {
+            nextSessionId = prevState.activeSessionId
+            nextEntries = prevState.entries
+            nextTokIn = prevState.tokIn
+            nextTokOut = prevState.tokOut
+            nextCost = prevState.costUsd
+            nextExchanges = prevState.exchanges
+        }
+
+        val projects = projectStore.listProjects()
         _state.update {
             it.copy(
                 workspaceProjects = projects,
                 activeProjectId = project.id,
+                activeSessionId = nextSessionId,
+                savedSessions = sessionStore.listSessions(),
                 envDiagnostics = diag,
                 extensions = exts,
-                projectsDialogOpen = false
+                projectsDialogOpen = false,
+                showAllChatEntries = if (switchedProject) false else it.showAllChatEntries,
+                attachments = if (switchedProject) emptyList() else it.attachments,
+                tokIn = nextTokIn,
+                tokOut = nextTokOut,
+                costUsd = nextCost,
+                exchanges = nextExchanges,
+                compacted = if (switchedProject) false else it.compacted,
+                entries = nextEntries
             )
         }
         rebuildLaunchPlan(diag = diag)
         syncExtensionUi(exts)
         if (announce) {
             PiSoundSynth.ok()
-            showToast("proyecto activo: ${project.name}", "⌂")
-            appendEntry(TermEntry.SysMsg(uid(), "⌂ workspace activo: ${project.name} (${project.fileCount} arch.)"))
+            val ruleTag = if (project.maxVisibleMessages > 0) " · máx ${project.maxVisibleMessages}" else ""
+            showToast("proyecto activo: ${project.name}$ruleTag", "⌂")
+            if (!switchedProject) {
+                appendEntry(TermEntry.SysMsg(uid(), "⌂ workspace activo: ${project.name} (${project.fileCount} arch.)"))
+            }
         }
     }
 
     fun selectWorkspaceProject(id: String) {
+        if (_state.value.busy && id != _state.value.activeProjectId) {
+            showToast("interrumpe la ejecución primero (esc) antes de cambiar de proyecto", "⚠", isWarning = true)
+            return
+        }
         val picked = projectStore.selectProject(id)
         applyActiveProject(picked, announce = true)
     }
 
-    fun createWorkspaceProject(name: String, description: String = "") {
-        val res = projectStore.createProject(name, description)
+    fun createWorkspaceProject(
+        name: String,
+        description: String = "",
+        chatRules: String = "",
+        maxVisibleMessages: Int = WorkspaceProjectStore.DEFAULT_MAX_VISIBLE_MESSAGES,
+        compactSysMessages: Boolean = false
+    ) {
+        if (_state.value.busy) {
+            showToast("interrumpe la ejecución primero (esc)", "⚠", isWarning = true)
+            return
+        }
+        val res = projectStore.createProject(name, description, chatRules, maxVisibleMessages, compactSysMessages)
         res.onSuccess { created ->
             applyActiveProject(created, announce = true)
         }.onFailure { err ->
@@ -350,17 +449,25 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun updateWorkspaceProject(id: String, name: String, description: String) {
-        val res = projectStore.updateProject(id, name, description)
+    fun updateWorkspaceProject(
+        id: String,
+        name: String,
+        description: String,
+        chatRules: String? = null,
+        maxVisibleMessages: Int? = null,
+        compactSysMessages: Boolean? = null
+    ) {
+        val res = projectStore.updateProject(id, name, description, chatRules, maxVisibleMessages, compactSysMessages)
         res.onSuccess { updated ->
             _state.update {
                 it.copy(
                     workspaceProjects = projectStore.listProjects(),
-                    activeProjectId = projectStore.getActiveProjectId()
+                    activeProjectId = projectStore.getActiveProjectId(),
+                    showAllChatEntries = if (id == it.activeProjectId) false else it.showAllChatEntries
                 )
             }
             PiSoundSynth.ok()
-            showToast("proyecto actualizado: ${updated.name}", "✔")
+            showToast("proyecto y reglas guardados: ${updated.name}", "✔")
         }.onFailure { err ->
             PiSoundSynth.err()
             showToast(err.message ?: "error actualizando proyecto", "✖", isError = true)
@@ -368,20 +475,28 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteWorkspaceProject(id: String) {
+        if (_state.value.busy && id == _state.value.activeProjectId) {
+            showToast("interrumpe la ejecución primero (esc)", "⚠", isWarning = true)
+            return
+        }
+        val wasActive = id == _state.value.activeProjectId
         val res = projectStore.deleteProject(id)
         res.onSuccess { remaining ->
-            val active = projectStore.getActiveProject()
-            val diag = AndroidLinuxEnv.inspect(getApplication(), _state.value.distro, active.path)
-            _state.update {
-                it.copy(
-                    workspaceProjects = remaining,
-                    activeProjectId = active.id,
-                    envDiagnostics = diag
-                )
+            sessionStore.deleteSessionsForProject(id)
+            if (wasActive) {
+                val fallback = projectStore.getActiveProject()
+                applyActiveProject(fallback, announce = false, persistOutgoing = false)
+            } else {
+                _state.update {
+                    it.copy(
+                        workspaceProjects = remaining,
+                        activeProjectId = projectStore.getActiveProjectId(),
+                        savedSessions = sessionStore.listSessions()
+                    )
+                }
             }
-            rebuildLaunchPlan(diag = diag)
             PiSoundSynth.ok()
-            showToast("proyecto eliminado", "⌫")
+            showToast("proyecto y sus chats eliminados", "⌫")
         }.onFailure { err ->
             PiSoundSynth.err()
             showToast(err.message ?: "no se pudo eliminar", "✖", isError = true)
@@ -455,8 +570,10 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             showToast("interrumpe la ejecución primero (esc)", "⚠", isWarning = true)
             return
         }
+        val activeProjId = _state.value.activeProjectId
         val newId = sessionStore.newSessionId()
         prefs.saveActiveSessionId(newId)
+        projectStore.setProjectLastSessionId(activeProjId, newId)
         conversationHistory.clear()
         val diag = _state.value.envDiagnostics ?: inspectCurrentEnv(_state.value.distro)
         _state.update {
@@ -467,13 +584,15 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                 costUsd = 0.0,
                 exchanges = 0,
                 compacted = false,
+                showAllChatEntries = false,
                 attachments = emptyList(),
                 entries = buildInitialEntries(diag, it.providerConfig, it.providerKeyReady, null),
-                savedSessions = sessionStore.listSessions()
+                savedSessions = sessionStore.listSessions(),
+                workspaceProjects = projectStore.listProjects()
             )
         }
         PiSoundSynth.ok()
-        showToast("nueva sesión creada", "+")
+        showToast("nueva sesión en ${_state.value.activeProjectName}", "+")
     }
 
     fun switchSession(sessionId: String) {
@@ -482,23 +601,33 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val loaded = sessionStore.loadSession(sessionId) ?: return
+        val targetProj = projectStore.selectProject(loaded.projectId)
+        projectStore.setProjectLastSessionId(targetProj.id, sessionId)
         prefs.saveActiveSessionId(sessionId)
         conversationHistory.clear()
         conversationHistory.addAll(loaded.messages)
-        val diag = _state.value.envDiagnostics ?: inspectCurrentEnv(_state.value.distro)
+        val diag = AndroidLinuxEnv.inspect(getApplication(), _state.value.distro, targetProj.path)
+        val (exts, _) = extensionStore.scanWorkspaceExtensions(diag.workspaceDir)
         _state.update {
             it.copy(
+                activeProjectId = targetProj.id,
+                workspaceProjects = projectStore.listProjects(),
+                envDiagnostics = diag,
+                extensions = exts,
                 activeSessionId = sessionId,
                 tokIn = loaded.tokIn,
                 tokOut = loaded.tokOut,
                 costUsd = loaded.costUsd,
                 exchanges = loaded.messages.count { m -> m.role == "assistant" },
                 compacted = false,
+                showAllChatEntries = false,
                 attachments = emptyList(),
                 entries = buildInitialEntries(diag, it.providerConfig, it.providerKeyReady, loaded),
                 savedSessions = sessionStore.listSessions()
             )
         }
+        rebuildLaunchPlan(diag = diag)
+        syncExtensionUi(exts)
         PiSoundSynth.tick()
         showToast("sesión abierta: ${loaded.title}", "◫")
     }
@@ -510,10 +639,11 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteSession(sessionId: String) {
+        val activeProjId = _state.value.activeProjectId
         sessionStore.deleteSession(sessionId)
         val list = sessionStore.listSessions()
         if (sessionId == _state.value.activeSessionId) {
-            val next = list.firstOrNull()
+            val next = list.firstOrNull { it.projectId == activeProjId }
             if (next != null) switchSession(next.id) else createNewSession()
         } else {
             _state.update { it.copy(savedSessions = list) }
@@ -562,7 +692,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         val msgCount = keptEntries.count { it is TermEntry.UserMsg || it is TermEntry.AgentMsg }
         val keptMsgs = conversationHistory.take(msgCount.coerceAtLeast(1))
         val curTitle = st.savedSessions.firstOrNull { it.id == st.activeSessionId }?.title ?: "sesión"
-        val newId = sessionStore.forkSession(curTitle, keptMsgs, keptEntries, st.tokIn, st.tokOut, st.costUsd)
+        val newId = sessionStore.forkSession(curTitle, keptMsgs, keptEntries, st.tokIn, st.tokOut, st.costUsd, projectId = st.activeProjectId)
         switchSession(newId)
         PiSoundSynth.chime()
         showToast("sesión bifurcada (fork)", "⑂")
@@ -2539,6 +2669,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        val activeProject = _state.value.activeProject ?: projectStore.getActiveProject()
         val reply = agentClient.runAgentTurn(
             config = cfg,
             apiKey = apiKey,
@@ -2555,6 +2686,8 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             distro = _state.value.distro,
             launchPlan = _state.value.launchPlan,
             checkpointStore = checkpointStore,
+            projectName = activeProject.name,
+            projectRules = activeProject.chatRules,
             onEvent = { ev ->
                 when (ev) {
                     is AgentLoopEvent.Status -> updateThink(thinkId, ev.label, false)

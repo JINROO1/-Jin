@@ -15,13 +15,26 @@ data class WorkspaceProject(
     val path: String,
     val isDefault: Boolean = false,
     val updatedAt: Long = 0L,
-    val fileCount: Int = 0
+    val fileCount: Int = 0,
+    val chatRules: String = "",
+    val maxVisibleMessages: Int = WorkspaceProjectStore.DEFAULT_MAX_VISIBLE_MESSAGES,
+    val compactSysMessages: Boolean = false,
+    val lastSessionId: String = ""
 )
+
+data class FilteredChatEntries(
+    val entries: List<TermEntry>,
+    val hiddenByLimit: Int,
+    val hiddenSysCount: Int
+) {
+    val totalHidden: Int get() = hiddenByLimit + hiddenSysCount
+}
 
 /**
  * Gestiona proyectos aislados del Workspace donde trabaja el agente y la PTY:
  *  - El proyecto "default" apunta a `filesDir/workspace` (100% compatible con archivos previos).
  *  - Los proyectos adicionales viven confinados dentro de `filesDir/workspaces/<slug>`.
+ *  - Cada proyecto conserva su propio chat (`lastSessionId`) y sus reglas de vista/agente.
  */
 class WorkspaceProjectStore(private val context: Context) {
 
@@ -33,8 +46,16 @@ class WorkspaceProjectStore(private val context: Context) {
 
     companion object {
         const val DEFAULT_PROJECT_ID = "default"
+        const val DEFAULT_MAX_VISIBLE_MESSAGES = 40
+        val VISIBLE_LIMIT_PRESETS = listOf(15, 30, 60, 100, 0)
         private const val KEY_PROJECTS = "projects_json"
         private const val KEY_ACTIVE_ID = "active_project_id"
+        private const val KEY_DEF_NAME = "default_name"
+        private const val KEY_DEF_DESC = "default_desc"
+        private const val KEY_DEF_RULES = "default_chat_rules"
+        private const val KEY_DEF_MAX_MSGS = "default_max_visible_messages"
+        private const val KEY_DEF_COMPACT_SYS = "default_compact_sys_messages"
+        private const val KEY_DEF_LAST_SESSION = "default_last_session_id"
 
         fun sanitizeSlug(rawName: String): String {
             val cleaned = rawName.trim().lowercase(Locale.ROOT)
@@ -43,6 +64,47 @@ class WorkspaceProjectStore(private val context: Context) {
                 .trim('-', '_')
                 .take(40)
             return cleaned.ifBlank { "proyecto" }
+        }
+
+        fun normalizeMaxVisible(raw: Int): Int = when {
+            raw <= 0 -> 0
+            raw < 5 -> 5
+            raw > 500 -> 500
+            else -> raw
+        }
+
+        fun filterVisibleEntries(
+            entries: List<TermEntry>,
+            maxVisibleMessages: Int,
+            compactSysMessages: Boolean,
+            showAllOverride: Boolean
+        ): FilteredChatEntries {
+            if (showAllOverride || entries.isEmpty()) {
+                return FilteredChatEntries(entries = entries, hiddenByLimit = 0, hiddenSysCount = 0)
+            }
+            val banner = entries.firstOrNull() as? TermEntry.Banner
+            val rest = if (banner != null) entries.drop(1) else entries
+
+            var hiddenSys = 0
+            val sysFiltered = if (compactSysMessages) {
+                rest.filter { entry ->
+                    val drop = entry is TermEntry.SysMsg && !entry.isError
+                    if (drop) hiddenSys++
+                    !drop
+                }
+            } else {
+                rest
+            }
+
+            val limit = normalizeMaxVisible(maxVisibleMessages)
+            val hiddenLimit = if (limit in 1 until sysFiltered.size) sysFiltered.size - limit else 0
+            val tail = if (hiddenLimit > 0) sysFiltered.takeLast(limit) else sysFiltered
+            val visible = if (banner != null) listOf(banner) + tail else tail
+            return FilteredChatEntries(
+                entries = visible,
+                hiddenByLimit = hiddenLimit,
+                hiddenSysCount = hiddenSys
+            )
         }
     }
 
@@ -89,7 +151,14 @@ class WorkspaceProjectStore(private val context: Context) {
                 path = file.absolutePath,
                 isDefault = false,
                 updatedAt = obj.optLong("updated_at", 0L),
-                fileCount = countFilesBounded(file)
+                fileCount = countFilesBounded(file),
+                chatRules = obj.optString("chat_rules", "").trim().take(2000),
+                maxVisibleMessages = normalizeMaxVisible(
+                    if (obj.has("max_visible_messages")) obj.optInt("max_visible_messages", DEFAULT_MAX_VISIBLE_MESSAGES)
+                    else DEFAULT_MAX_VISIBLE_MESSAGES
+                ),
+                compactSysMessages = obj.optBoolean("compact_sys_messages", false),
+                lastSessionId = obj.optString("last_session_id", "").trim()
             )
         }
         return list
@@ -105,6 +174,10 @@ class WorkspaceProjectStore(private val context: Context) {
                     .put("description", p.description)
                     .put("path", p.path)
                     .put("updated_at", p.updatedAt)
+                    .put("chat_rules", p.chatRules)
+                    .put("max_visible_messages", p.maxVisibleMessages)
+                    .put("compact_sys_messages", p.compactSysMessages)
+                    .put("last_session_id", p.lastSessionId)
             )
         }
         prefs.edit().putString(KEY_PROJECTS, arr.toString()).apply()
@@ -112,8 +185,12 @@ class WorkspaceProjectStore(private val context: Context) {
 
     fun listProjects(): List<WorkspaceProject> {
         val defDir = defaultRoot
-        val defName = prefs.getString("default_name", "workspace")?.takeIf { it.isNotBlank() } ?: "workspace"
-        val defDesc = prefs.getString("default_desc", "Workspace principal del agente").orEmpty()
+        val defName = prefs.getString(KEY_DEF_NAME, "workspace")?.takeIf { it.isNotBlank() } ?: "workspace"
+        val defDesc = prefs.getString(KEY_DEF_DESC, "Workspace principal del agente").orEmpty()
+        val defRules = prefs.getString(KEY_DEF_RULES, "").orEmpty().trim().take(2000)
+        val defMaxMsgs = normalizeMaxVisible(prefs.getInt(KEY_DEF_MAX_MSGS, DEFAULT_MAX_VISIBLE_MESSAGES))
+        val defCompactSys = prefs.getBoolean(KEY_DEF_COMPACT_SYS, false)
+        val defLastSession = prefs.getString(KEY_DEF_LAST_SESSION, "").orEmpty().trim()
         val defaultProj = WorkspaceProject(
             id = DEFAULT_PROJECT_ID,
             name = defName,
@@ -121,7 +198,11 @@ class WorkspaceProjectStore(private val context: Context) {
             path = defDir.absolutePath,
             isDefault = true,
             updatedAt = defDir.lastModified(),
-            fileCount = countFilesBounded(defDir)
+            fileCount = countFilesBounded(defDir),
+            chatRules = defRules,
+            maxVisibleMessages = defMaxMsgs,
+            compactSysMessages = defCompactSys,
+            lastSessionId = defLastSession
         )
         return listOf(defaultProj) + loadRawEntries().sortedByDescending { it.updatedAt }
     }
@@ -144,7 +225,27 @@ class WorkspaceProjectStore(private val context: Context) {
         return match
     }
 
-    fun createProject(name: String, description: String = ""): Result<WorkspaceProject> {
+    fun setProjectLastSessionId(projectId: String, sessionId: String) {
+        val cleanSession = sessionId.trim()
+        if (projectId == DEFAULT_PROJECT_ID) {
+            prefs.edit().putString(KEY_DEF_LAST_SESSION, cleanSession).apply()
+            return
+        }
+        val entries = loadRawEntries()
+        val idx = entries.indexOfFirst { it.id == projectId }
+        if (idx < 0) return
+        if (entries[idx].lastSessionId == cleanSession) return
+        entries[idx] = entries[idx].copy(lastSessionId = cleanSession)
+        persistEntries(entries)
+    }
+
+    fun createProject(
+        name: String,
+        description: String = "",
+        chatRules: String = "",
+        maxVisibleMessages: Int = DEFAULT_MAX_VISIBLE_MESSAGES,
+        compactSysMessages: Boolean = false
+    ): Result<WorkspaceProject> {
         val cleanName = name.trim()
         if (cleanName.isEmpty()) {
             return Result.failure(IllegalArgumentException("Escribe un nombre para el proyecto."))
@@ -184,7 +285,11 @@ class WorkspaceProjectStore(private val context: Context) {
             path = targetDir.absolutePath,
             isDefault = false,
             updatedAt = now,
-            fileCount = 0
+            fileCount = 0,
+            chatRules = chatRules.trim().take(2000),
+            maxVisibleMessages = normalizeMaxVisible(maxVisibleMessages),
+            compactSysMessages = compactSysMessages,
+            lastSessionId = ""
         )
         entries.add(0, project)
         persistEntries(entries)
@@ -192,17 +297,27 @@ class WorkspaceProjectStore(private val context: Context) {
         return Result.success(project)
     }
 
-    fun updateProject(id: String, newName: String, newDescription: String): Result<WorkspaceProject> {
+    fun updateProject(
+        id: String,
+        newName: String,
+        newDescription: String,
+        chatRules: String? = null,
+        maxVisibleMessages: Int? = null,
+        compactSysMessages: Boolean? = null
+    ): Result<WorkspaceProject> {
         val cleanName = newName.trim()
         if (cleanName.isEmpty()) {
             return Result.failure(IllegalArgumentException("El nombre no puede estar vacío."))
         }
         val cleanDesc = newDescription.trim().take(160)
         if (id == DEFAULT_PROJECT_ID) {
-            prefs.edit()
-                .putString("default_name", cleanName.take(48))
-                .putString("default_desc", cleanDesc)
-                .apply()
+            val editor = prefs.edit()
+                .putString(KEY_DEF_NAME, cleanName.take(48))
+                .putString(KEY_DEF_DESC, cleanDesc)
+            if (chatRules != null) editor.putString(KEY_DEF_RULES, chatRules.trim().take(2000))
+            if (maxVisibleMessages != null) editor.putInt(KEY_DEF_MAX_MSGS, normalizeMaxVisible(maxVisibleMessages))
+            if (compactSysMessages != null) editor.putBoolean(KEY_DEF_COMPACT_SYS, compactSysMessages)
+            editor.apply()
             return Result.success(listProjects().first { it.id == DEFAULT_PROJECT_ID })
         }
 
@@ -211,10 +326,14 @@ class WorkspaceProjectStore(private val context: Context) {
         if (idx < 0) {
             return Result.failure(NoSuchElementException("Proyecto no encontrado."))
         }
-        val updated = entries[idx].copy(
+        val current = entries[idx]
+        val updated = current.copy(
             name = cleanName.take(48),
             description = cleanDesc,
-            updatedAt = System.currentTimeMillis()
+            updatedAt = System.currentTimeMillis(),
+            chatRules = chatRules?.trim()?.take(2000) ?: current.chatRules,
+            maxVisibleMessages = maxVisibleMessages?.let { normalizeMaxVisible(it) } ?: current.maxVisibleMessages,
+            compactSysMessages = compactSysMessages ?: current.compactSysMessages
         )
         entries[idx] = updated
         persistEntries(entries)

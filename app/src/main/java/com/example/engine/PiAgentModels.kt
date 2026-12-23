@@ -171,5 +171,6 @@ data class SavedSessionInfo(
     val id: String,
     val title: String,
     val updatedAtMs: Long,
-    val messageCount: Int
+    val messageCount: Int,
+    val projectId: String = WorkspaceProjectStore.DEFAULT_PROJECT_ID
 )

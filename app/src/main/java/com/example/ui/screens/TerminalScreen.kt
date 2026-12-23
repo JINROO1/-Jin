@@ -92,6 +92,7 @@ import com.example.ui.components.QuestionPromptCard
 import com.example.ui.components.RichMarkdownBlock
 import com.example.ui.components.TodoCardView
 import com.example.ui.components.ToolBlockCard
+import com.example.engine.WorkspaceProjectStore
 import com.example.ui.components.extAccentColor
 import com.example.ui.components.rememberCrtFlickerAlpha
 import com.example.ui.theme.JetBrainsMonoFamily
@@ -131,6 +132,7 @@ fun TerminalScreen(
     onAnswerQuestion: (String, String) -> Unit = { _, _ -> },
     onExtensionAction: (String) -> Unit = {},
     onDismissExtensionWidget: (String, String) -> Unit = { _, _ -> },
+    onToggleShowAllEntries: () -> Unit = {},
     showConsoleButton: Boolean,
     modifier: Modifier = Modifier
 ) {
@@ -147,14 +149,44 @@ fun TerminalScreen(
     var isProgrammaticScroll by remember { mutableStateOf(false) }
     val userDragging by listState.interactionSource.collectIsDraggedAsState()
 
+    val activeProject = state.activeProject
+    val filteredChat = remember(
+        state.entries,
+        activeProject?.maxVisibleMessages,
+        activeProject?.compactSysMessages,
+        state.showAllChatEntries
+    ) {
+        WorkspaceProjectStore.filterVisibleEntries(
+            entries = state.entries,
+            maxVisibleMessages = activeProject?.maxVisibleMessages ?: WorkspaceProjectStore.DEFAULT_MAX_VISIBLE_MESSAGES,
+            compactSysMessages = activeProject?.compactSysMessages ?: false,
+            showAllOverride = state.showAllChatEntries
+        )
+    }
+    val visibleEntries = filteredChat.entries
+    val wouldHideIfLimited by remember(
+        state.entries,
+        activeProject?.maxVisibleMessages,
+        activeProject?.compactSysMessages
+    ) {
+        derivedStateOf {
+            WorkspaceProjectStore.filterVisibleEntries(
+                entries = state.entries,
+                maxVisibleMessages = activeProject?.maxVisibleMessages ?: WorkspaceProjectStore.DEFAULT_MAX_VISIBLE_MESSAGES,
+                compactSysMessages = activeProject?.compactSysMessages ?: false,
+                showAllOverride = false
+            ).totalHidden
+        }
+    }
+
     val canScrollToBottom by remember {
         derivedStateOf {
-            listState.canScrollForward && state.entries.isNotEmpty()
+            listState.canScrollForward && visibleEntries.isNotEmpty()
         }
     }
 
     suspend fun scrollToExactBottom(animate: Boolean) {
-        val last = state.entries.lastIndex
+        val last = visibleEntries.lastIndex
         if (last < 0) return
         isProgrammaticScroll = true
         try {
@@ -180,8 +212,8 @@ fun TerminalScreen(
     }
 
     // Al enviar un nuevo mensaje del usuario, volver a seguir al agente automáticamente
-    val lastEntryId = state.entries.lastOrNull()?.id
-    val lastEntryIsUser = state.entries.lastOrNull() is TermEntry.UserMsg
+    val lastEntryId = visibleEntries.lastOrNull()?.id
+    val lastEntryIsUser = visibleEntries.lastOrNull() is TermEntry.UserMsg
     LaunchedEffect(lastEntryId, lastEntryIsUser) {
         if (lastEntryIsUser) {
             followAgent = true
@@ -213,9 +245,9 @@ fun TerminalScreen(
     }
 
     // Seguir al agente en tiempo real cuando llegan nuevos mensajes o crece el contenido en streaming
-    val tailContentSize by remember(state.entries) {
+    val tailContentSize by remember(visibleEntries) {
         derivedStateOf {
-            when (val last = state.entries.lastOrNull()) {
+            when (val last = visibleEntries.lastOrNull()) {
                 is TermEntry.AgentMsg -> last.markdown.length
                 is TermEntry.ThinkLine -> last.label.length
                 is TermEntry.ToolBlock -> last.rawOutput.length + if (last.isOpen) 1 else 0
@@ -224,8 +256,8 @@ fun TerminalScreen(
         }
     }
 
-    LaunchedEffect(state.entries.size, tailContentSize, followAgent, userDragging) {
-        if (followAgent && !userDragging && state.entries.isNotEmpty()) {
+    LaunchedEffect(visibleEntries.size, tailContentSize, followAgent, userDragging) {
+        if (followAgent && !userDragging && visibleEntries.isNotEmpty()) {
             scrollToExactBottom(animate = false)
         }
     }
@@ -373,6 +405,44 @@ fun TerminalScreen(
                         onDismissWidget = onDismissExtensionWidget
                     )
                 }
+                if (filteredChat.totalHidden > 0 || (state.showAllChatEntries && wouldHideIfLimited > 0)) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        val showAll = filteredChat.totalHidden > 0
+                        val chipLabel = if (showAll) {
+                            "↑ ${filteredChat.totalHidden} anteriores ocultos · ver todos"
+                        } else {
+                            "↺ aplicar límite (${activeProject?.name ?: "workspace"})"
+                        }
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(99.dp))
+                                .background(palette.surface.copy(alpha = 0.92f))
+                                .border(1.dp, palette.accents.cyan.copy(alpha = 0.45f), RoundedCornerShape(99.dp))
+                                .clickable {
+                                    followAgent = false
+                                    onToggleShowAllEntries()
+                                }
+                                .testTag(if (showAll) "btn_show_all_messages" else "btn_apply_chat_limit")
+                                .padding(horizontal = 12.dp, vertical = 5.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = chipLabel,
+                                fontFamily = JetBrainsMonoFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.5.sp,
+                                color = palette.accents.cyan,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
                 // Lista de mensajes
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     LazyColumn(
@@ -382,8 +452,8 @@ fun TerminalScreen(
                             .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        val lastAgentId = state.entries.lastOrNull { it is TermEntry.AgentMsg }?.id
-                        itemsIndexed(state.entries, key = { idx, item -> "${idx}_${item.id}" }) { _, entry ->
+                        val lastAgentId = visibleEntries.lastOrNull { it is TermEntry.AgentMsg }?.id
+                        itemsIndexed(visibleEntries, key = { idx, item -> "${idx}_${item.id}" }) { _, entry ->
                             when (entry) {
                                 is TermEntry.Banner -> PiBannerView(entry)
                                 is TermEntry.UserMsg -> UserMessageRow(

@@ -22,7 +22,8 @@ class PiSessionStore(context: Context) {
         val entries: List<TermEntry>,
         val tokIn: Int,
         val tokOut: Int,
-        val costUsd: Double
+        val costUsd: Double,
+        val projectId: String = WorkspaceProjectStore.DEFAULT_PROJECT_ID
     )
 
     fun newSessionId(): String = "s_${UUID.randomUUID().toString().take(8)}"
@@ -39,13 +40,16 @@ class PiSessionStore(context: Context) {
         tokIn: Int,
         tokOut: Int,
         costUsd: Double,
-        explicitTitle: String? = null
+        explicitTitle: String? = null,
+        projectId: String? = null
     ) {
         runCatching {
             val file = sessionFile(id)
-            val prevTitle = if (explicitTitle == null && file.exists()) {
-                runCatching { JSONObject(file.readText()).optString("title") }.getOrNull()
-            } else null
+            val prevObj = if (file.exists()) runCatching { JSONObject(file.readText()) }.getOrNull() else null
+            val prevTitle = if (explicitTitle == null) prevObj?.optString("title") else null
+            val effectiveProjectId = projectId?.takeIf { it.isNotBlank() }
+                ?: prevObj?.optString("project_id")?.takeIf { it.isNotBlank() }
+                ?: WorkspaceProjectStore.DEFAULT_PROJECT_ID
 
             val derivedTitle = explicitTitle?.take(48)
                 ?: prevTitle?.takeIf { it.isNotBlank() && it != "sesión sin título" }
@@ -82,6 +86,7 @@ class PiSessionStore(context: Context) {
 
             val root = JSONObject()
                 .put("id", id)
+                .put("project_id", effectiveProjectId)
                 .put("title", derivedTitle)
                 .put("updated_at", System.currentTimeMillis())
                 .put("tok_in", tokIn)
@@ -137,7 +142,8 @@ class PiSessionStore(context: Context) {
                 entries = entries,
                 tokIn = root.optInt("tok_in", 0),
                 tokOut = root.optInt("tok_out", 0),
-                costUsd = root.optDouble("cost_usd", 0.0)
+                costUsd = root.optDouble("cost_usd", 0.0),
+                projectId = root.optString("project_id").ifBlank { WorkspaceProjectStore.DEFAULT_PROJECT_ID }
             )
         }.getOrNull()
     }
@@ -159,7 +165,8 @@ class PiSessionStore(context: Context) {
         entries: List<TermEntry>,
         tokIn: Int,
         tokOut: Int,
-        costUsd: Double
+        costUsd: Double,
+        projectId: String = WorkspaceProjectStore.DEFAULT_PROJECT_ID
     ): String {
         val newId = newSessionId()
         val forkTitle = "⑂ ${baseTitle.removePrefix("⑂ ").take(42)} (fork)"
@@ -170,7 +177,8 @@ class PiSessionStore(context: Context) {
             tokIn = tokIn,
             tokOut = tokOut,
             costUsd = costUsd,
-            explicitTitle = forkTitle
+            explicitTitle = forkTitle,
+            projectId = projectId
         )
         return newId
     }
@@ -178,6 +186,14 @@ class PiSessionStore(context: Context) {
     fun deleteSession(id: String) {
         sessionFile(id).delete()
     }
+
+    fun deleteSessionsForProject(projectId: String) {
+        if (projectId.isBlank() || projectId == WorkspaceProjectStore.DEFAULT_PROJECT_ID) return
+        listSessionsForProject(projectId).forEach { deleteSession(it.id) }
+    }
+
+    fun listSessionsForProject(projectId: String): List<SavedSessionInfo> =
+        listSessions().filter { it.projectId == projectId }
 
     fun listSessions(): List<SavedSessionInfo> {
         return sessionsDir.listFiles { f -> f.extension == "json" }
@@ -190,7 +206,8 @@ class PiSessionStore(context: Context) {
                         id = root.optString("id", file.nameWithoutExtension),
                         title = root.optString("title", file.nameWithoutExtension),
                         updatedAtMs = root.optLong("updated_at", file.lastModified()),
-                        messageCount = arr?.length() ?: 0
+                        messageCount = arr?.length() ?: 0,
+                        projectId = root.optString("project_id").ifBlank { WorkspaceProjectStore.DEFAULT_PROJECT_ID }
                     )
                 }.getOrNull()
             }

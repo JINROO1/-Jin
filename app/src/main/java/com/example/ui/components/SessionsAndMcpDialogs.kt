@@ -58,6 +58,9 @@ fun SessionsDialog(
     sessions: List<SavedSessionInfo>,
     alwaysAllowedCount: Int,
     checkpointCount: Int,
+    activeProjectId: String = "default",
+    activeProjectName: String = "workspace",
+    projectNamesById: Map<String, String> = emptyMap(),
     onNewSession: () -> Unit,
     onSelectSession: (String) -> Unit,
     onRenameSession: (String, String) -> Unit,
@@ -72,7 +75,11 @@ fun SessionsDialog(
     val palette = PiTheme.palette
     var editingId by remember { mutableStateOf<String?>(null) }
     var renameText by remember { mutableStateOf("") }
+    var showAllProjects by remember { mutableStateOf(false) }
     val fmt = remember { SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()) }
+    val displayedSessions = remember(sessions, activeProjectId, showAllProjects) {
+        if (showAllProjects) sessions else sessions.filter { it.projectId == activeProjectId }
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -167,15 +174,45 @@ fun SessionsDialog(
 
             HorizontalDivider(color = palette.border)
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                PiActionChip(
+                    label = "⌂ $activeProjectName (${sessions.count { it.projectId == activeProjectId }})",
+                    fg = if (!showAllProjects) palette.priBright else palette.dim,
+                    bg = if (!showAllProjects) palette.pri.copy(alpha = 0.20f) else palette.bg1,
+                    border = if (!showAllProjects) palette.pri else palette.border,
+                    tag = "sessions_filter_project",
+                    onClick = { showAllProjects = false }
+                )
+                PiActionChip(
+                    label = "todos (${sessions.size})",
+                    fg = if (showAllProjects) palette.accents.cyan else palette.dim,
+                    bg = if (showAllProjects) palette.accents.cyan.copy(alpha = 0.16f) else palette.bg1,
+                    border = if (showAllProjects) palette.accents.cyan.copy(alpha = 0.55f) else palette.border,
+                    tag = "sessions_filter_all",
+                    onClick = { showAllProjects = true }
+                )
+            }
+
             Column(
                 modifier = Modifier.fillMaxWidth().heightIn(max = 300.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                if (sessions.isEmpty()) {
-                    Text("Aún no hay sesiones guardadas.", fontFamily = JetBrainsMonoFamily, fontSize = 11.5.sp, color = palette.faint)
+                if (displayedSessions.isEmpty()) {
+                    Text(
+                        if (showAllProjects) "Aún no hay sesiones guardadas."
+                        else "Aún no hay chats guardados en «$activeProjectName».",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 11.5.sp,
+                        color = palette.faint
+                    )
                 }
-                sessions.forEach { s ->
+                displayedSessions.forEach { s ->
                     val isCurrent = s.id == activeSessionId
+                    val projLabel = projectNamesById[s.projectId] ?: s.projectId
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -232,10 +269,13 @@ fun SessionsDialog(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "${s.messageCount} msgs · ${fmt.format(Date(s.updatedAtMs))}",
+                                        text = "${s.messageCount} msgs · ${fmt.format(Date(s.updatedAtMs))}" +
+                                            if (showAllProjects) " · ⌂ $projLabel" else "",
                                         fontFamily = JetBrainsMonoFamily,
                                         fontSize = 10.sp,
-                                        color = palette.faint
+                                        color = palette.faint,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }

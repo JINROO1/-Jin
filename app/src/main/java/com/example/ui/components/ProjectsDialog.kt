@@ -6,6 +6,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -13,8 +15,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -36,16 +40,19 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.engine.WorkspaceProject
+import com.example.engine.WorkspaceProjectStore
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.PiTheme
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ProjectsDialog(
     activeProjectId: String,
     projects: List<WorkspaceProject>,
+    sessionsByProject: Map<String, Int> = emptyMap(),
     onSelectProject: (String) -> Unit,
-    onCreateProject: (name: String, description: String) -> Unit,
-    onUpdateProject: (id: String, name: String, description: String) -> Unit,
+    onCreateProject: (name: String, description: String, chatRules: String, maxVisibleMessages: Int, compactSysMessages: Boolean) -> Unit,
+    onUpdateProject: (id: String, name: String, description: String, chatRules: String, maxVisibleMessages: Int, compactSysMessages: Boolean) -> Unit,
     onDeleteProject: (id: String) -> Unit,
     onImportFolder: () -> Unit,
     onDismiss: () -> Unit
@@ -55,6 +62,9 @@ fun ProjectsDialog(
     var editingProjectId by remember { mutableStateOf<String?>(null) }
     var nameInput by remember { mutableStateOf("") }
     var descInput by remember { mutableStateOf("") }
+    var rulesInput by remember { mutableStateOf("") }
+    var maxVisibleInput by remember { mutableStateOf(WorkspaceProjectStore.DEFAULT_MAX_VISIBLE_MESSAGES) }
+    var compactSysInput by remember { mutableStateOf(false) }
     var formError by remember { mutableStateOf<String?>(null) }
     var confirmDeleteId by remember { mutableStateOf<String?>(null) }
 
@@ -63,6 +73,9 @@ fun ProjectsDialog(
         editingProjectId = null
         nameInput = ""
         descInput = ""
+        rulesInput = ""
+        maxVisibleInput = WorkspaceProjectStore.DEFAULT_MAX_VISIBLE_MESSAGES
+        compactSysInput = false
         formError = null
     }
 
@@ -134,6 +147,9 @@ fun ProjectsDialog(
                             editingProjectId = null
                             nameInput = ""
                             descInput = ""
+                            rulesInput = ""
+                            maxVisibleInput = WorkspaceProjectStore.DEFAULT_MAX_VISIBLE_MESSAGES
+                            compactSysInput = false
                             formError = null
                             formOpen = !formOpen
                         }
@@ -178,14 +194,16 @@ fun ProjectsDialog(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .heightIn(max = 340.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(palette.bg1)
                         .border(1.dp, palette.pri.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                        .verticalScroll(rememberScrollState())
                         .padding(10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = if (editingProjectId != null) "✎ editar proyecto" else "＋ crear nuevo proyecto",
+                        text = if (editingProjectId != null) "✎ editar proyecto y reglas" else "＋ crear proyecto con chat propio",
                         fontFamily = JetBrainsMonoFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 11.sp,
@@ -205,6 +223,55 @@ fun ProjectsDialog(
                         placeholder = "Descripción opcional (stack, objetivo…)",
                         tag = "project_desc_input",
                         onValueChange = { descInput = it }
+                    )
+                    Text(
+                        text = "límite de mensajes visibles en el chat",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 10.5.sp,
+                        color = palette.dim
+                    )
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        WorkspaceProjectStore.VISIBLE_LIMIT_PRESETS.forEach { preset ->
+                            val selected = maxVisibleInput == preset
+                            val label = if (preset == 0) "todos" else "$preset"
+                            PiActionChip(
+                                label = label,
+                                fg = if (selected) palette.priBright else palette.dim,
+                                bg = if (selected) palette.pri.copy(alpha = 0.22f) else palette.surface,
+                                border = if (selected) palette.pri else palette.border,
+                                tag = "project_limit_$label",
+                                onClick = { maxVisibleInput = preset }
+                            )
+                        }
+                    }
+                    PiActionChip(
+                        label = if (compactSysInput) "✔ ocultar avisos del sistema" else "○ ocultar avisos del sistema",
+                        fg = if (compactSysInput) palette.accents.cyan else palette.dim,
+                        bg = if (compactSysInput) palette.accents.cyan.copy(alpha = 0.14f) else palette.surface,
+                        border = if (compactSysInput) palette.accents.cyan.copy(alpha = 0.55f) else palette.border,
+                        tag = "project_compact_sys_toggle",
+                        onClick = { compactSysInput = !compactSysInput }
+                    )
+                    Text(
+                        text = "reglas del agente para este proyecto (opcional)",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 10.5.sp,
+                        color = palette.dim
+                    )
+                    ProjectTextField(
+                        value = rulesInput,
+                        placeholder = "Ej: respuestas cortas, usa Kotlin, no crees archivos extra…",
+                        tag = "project_rules_input",
+                        singleLine = false,
+                        minLines = 2,
+                        maxLines = 5,
+                        onValueChange = { rulesInput = it.take(2000) }
                     )
                     formError?.let { err ->
                         Text(
@@ -237,9 +304,9 @@ fun ProjectsDialog(
                                     }
                                     val editId = editingProjectId
                                     if (editId != null) {
-                                        onUpdateProject(editId, clean, descInput.trim())
+                                        onUpdateProject(editId, clean, descInput.trim(), rulesInput.trim(), maxVisibleInput, compactSysInput)
                                     } else {
-                                        onCreateProject(clean, descInput.trim())
+                                        onCreateProject(clean, descInput.trim(), rulesInput.trim(), maxVisibleInput, compactSysInput)
                                     }
                                     resetForm()
                                 }
@@ -344,6 +411,59 @@ fun ProjectsDialog(
                             )
                         }
 
+                        val chatCount = sessionsByProject[proj.id] ?: 0
+                        val limitBadge = if (proj.maxVisibleMessages > 0) "máx ${proj.maxVisibleMessages} msgs" else "todos msgs"
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "$chatCount chat${if (chatCount == 1) "" else "s"}",
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 9.5.sp,
+                                color = palette.pri,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(palette.pri.copy(alpha = 0.12f))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                            Text(
+                                text = limitBadge,
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 9.5.sp,
+                                color = palette.accents.cyan,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(palette.accents.cyan.copy(alpha = 0.10f))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                            if (proj.compactSysMessages) {
+                                Text(
+                                    text = "sin sys",
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 9.5.sp,
+                                    color = palette.accents.amber,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .background(palette.accents.amber.copy(alpha = 0.10f))
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                            if (proj.chatRules.isNotBlank()) {
+                                Text(
+                                    text = "reglas activas",
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 9.5.sp,
+                                    color = palette.accents.green,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .background(palette.accents.green.copy(alpha = 0.10f))
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+
                         Text(
                             text = if (proj.isDefault) "…/files/workspace" else "…/workspaces/${proj.id}",
                             fontFamily = JetBrainsMonoFamily,
@@ -396,7 +516,7 @@ fun ProjectsDialog(
                                     onClick = { onSelectProject(proj.id) }
                                 )
                                 PiActionChip(
-                                    label = "editar",
+                                    label = "editar / reglas",
                                     fg = palette.accents.cyan,
                                     bg = palette.accents.cyan.copy(alpha = 0.12f),
                                     border = palette.accents.cyan.copy(alpha = 0.45f),
@@ -405,6 +525,9 @@ fun ProjectsDialog(
                                         editingProjectId = proj.id
                                         nameInput = proj.name
                                         descInput = proj.description
+                                        rulesInput = proj.chatRules
+                                        maxVisibleInput = proj.maxVisibleMessages
+                                        compactSysInput = proj.compactSysMessages
                                         formError = null
                                         formOpen = true
                                     }
@@ -433,6 +556,9 @@ private fun ProjectTextField(
     value: String,
     placeholder: String,
     tag: String,
+    singleLine: Boolean = true,
+    minLines: Int = 1,
+    maxLines: Int = 1,
     onValueChange: (String) -> Unit
 ) {
     val palette = PiTheme.palette
@@ -447,7 +573,9 @@ private fun ProjectTextField(
         BasicTextField(
             value = value,
             onValueChange = onValueChange,
-            singleLine = true,
+            singleLine = singleLine,
+            minLines = minLines,
+            maxLines = maxLines,
             textStyle = TextStyle(
                 fontFamily = JetBrainsMonoFamily,
                 fontSize = 11.5.sp,

@@ -351,6 +351,7 @@ data class PiUiState(
     val workspaceProjects: List<WorkspaceProject> = emptyList(),
     val activeProjectId: String = WorkspaceProjectStore.DEFAULT_PROJECT_ID,
     val projectsDialogOpen: Boolean = false,
+    val showAllChatEntries: Boolean = false,
     val skills: List<PiSkillItem> = emptyList(),
     val attachments: List<PiAttachment> = emptyList(),
     val paletteOpen: Boolean = false,
@@ -360,8 +361,10 @@ data class PiUiState(
     val alwaysAllowedCommands: Set<String> = emptySet(),
     val unreadMessages: Boolean = false
 ) {
+    val activeProject: WorkspaceProject?
+        get() = workspaceProjects.firstOrNull { it.id == activeProjectId }
     val activeProjectName: String
-        get() = workspaceProjects.firstOrNull { it.id == activeProjectId }?.name ?: "workspace"
+        get() = activeProject?.name ?: "workspace"
     val activeModel: String
         get() {
             val pool = extProviderModels.ifEmpty { PI_MODELS }

@@ -323,6 +323,7 @@ private fun PiTerminalAppShell(
                                 onAnswerQuestion = vm::answerQuestion,
                                 onExtensionAction = vm::submit,
                                 onDismissExtensionWidget = vm::dismissExtensionWidget,
+                                onToggleShowAllEntries = vm::toggleShowAllChatEntries,
                                 showConsoleButton = !isWide
                             )
                             PiTab.PTY -> ShellScreen(
@@ -431,11 +432,15 @@ private fun PiTerminalAppShell(
 
         // Diálogo multi-sesión + importación de carpeta SAF + reglas de permisos
         if (state.sessionsDialogOpen) {
+            val projectNames = state.workspaceProjects.associate { it.id to it.name }
             SessionsDialog(
                 activeSessionId = state.activeSessionId,
                 sessions = state.savedSessions,
                 alwaysAllowedCount = state.alwaysAllowedCommands.size,
                 checkpointCount = state.checkpointCount,
+                activeProjectId = state.activeProjectId,
+                activeProjectName = state.activeProjectName,
+                projectNamesById = projectNames,
                 onNewSession = vm::createNewSession,
                 onSelectSession = vm::switchSession,
                 onRenameSession = vm::renameSession,
@@ -487,9 +492,11 @@ private fun PiTerminalAppShell(
 
         // Gestor de proyectos del Workspace
         if (state.projectsDialogOpen) {
+            val sessionsByProject = state.savedSessions.groupingBy { it.projectId }.eachCount()
             ProjectsDialog(
                 activeProjectId = state.activeProjectId,
                 projects = state.workspaceProjects,
+                sessionsByProject = sessionsByProject,
                 onSelectProject = vm::selectWorkspaceProject,
                 onCreateProject = vm::createWorkspaceProject,
                 onUpdateProject = vm::updateWorkspaceProject,

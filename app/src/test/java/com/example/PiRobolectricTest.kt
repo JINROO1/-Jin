@@ -604,4 +604,72 @@ class PiRobolectricTest {
         assertFalse(File(created.path).exists())
         assertEquals(com.example.engine.WorkspaceProjectStore.DEFAULT_PROJECT_ID, vm.state.value.activeProjectId)
     }
+
+    @Test
+    fun workspaceProject_isolatedChatsAndRules() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val projectStore = com.example.engine.WorkspaceProjectStore(app)
+        val sessionStore = com.example.engine.PiSessionStore(app)
+
+        val projA = projectStore.createProject(
+            name = "Alpha",
+            description = "Backend",
+            chatRules = "Responde en español conciso",
+            maxVisibleMessages = 15,
+            compactSysMessages = true
+        ).getOrThrow()
+        assertEquals("Responde en español conciso", projA.chatRules)
+        assertEquals(15, projA.maxVisibleMessages)
+        assertTrue(projA.compactSysMessages)
+
+        val projB = projectStore.createProject(
+            name = "Beta",
+            description = "UI",
+            chatRules = "Usa Jetpack Compose",
+            maxVisibleMessages = 60,
+            compactSysMessages = false
+        ).getOrThrow()
+
+        // Guardar sesiones aisladas para cada proyecto
+        val sA = sessionStore.newSessionId()
+        sessionStore.saveSession(
+            id = sA,
+            messages = listOf(com.example.engine.AgentConversationMessage("user", "pregunta en alpha")),
+            entries = listOf(TermEntry.UserMsg("u1", "pregunta en alpha", "10:00")),
+            tokIn = 10, tokOut = 20, costUsd = 0.0,
+            projectId = projA.id
+        )
+        projectStore.setProjectLastSessionId(projA.id, sA)
+
+        val sB = sessionStore.newSessionId()
+        sessionStore.saveSession(
+            id = sB,
+            messages = listOf(com.example.engine.AgentConversationMessage("user", "pregunta en beta")),
+            entries = listOf(TermEntry.UserMsg("u2", "pregunta en beta", "10:01")),
+            tokIn = 5, tokOut = 10, costUsd = 0.0,
+            projectId = projB.id
+        )
+        projectStore.setProjectLastSessionId(projB.id, sB)
+
+        assertEquals(listOf(sA), sessionStore.listSessionsForProject(projA.id).map { it.id })
+        assertEquals(listOf(sB), sessionStore.listSessionsForProject(projB.id).map { it.id })
+
+        // Cambiar entre proyectos debe cambiar el chat visible automáticamente
+        val vm = PiViewModel(app)
+        assertEquals(projB.id, vm.state.value.activeProjectId)
+        assertEquals(sB, vm.state.value.activeSessionId)
+        assertTrue(vm.state.value.entries.any { it is TermEntry.UserMsg && it.text == "pregunta en beta" })
+
+        vm.selectWorkspaceProject(projA.id)
+        assertEquals(projA.id, vm.state.value.activeProjectId)
+        assertEquals(sA, vm.state.value.activeSessionId)
+        assertTrue(vm.state.value.entries.any { it is TermEntry.UserMsg && it.text == "pregunta en alpha" })
+        assertTrue(vm.state.value.entries.none { it is TermEntry.UserMsg && it.text == "pregunta en beta" })
+
+        // Borrar Alpha también elimina sus sesiones asociadas
+        vm.deleteWorkspaceProject(projA.id)
+        assertTrue(sessionStore.listSessionsForProject(projA.id).isEmpty())
+        sessionStore.deleteSession(sB)
+        projectStore.deleteProject(projB.id)
+    }
 }
