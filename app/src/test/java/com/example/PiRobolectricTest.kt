@@ -522,4 +522,50 @@ class PiRobolectricTest {
         val loaded = PiKeyStore(app).loadProviderConfig()
         assertEquals(PiProvider.ANTHROPIC, loaded.provider)
     }
+
+    @Test
+    fun viewModel_modelPicker_and_bansosAgentTurnSkipsAnthropicKeyError() {
+        val raw = """
+            {"data":[{"id":"big-pickle"},{"id":"opencode/minimax-m2.5-free"},{"id":"big-pickle"},{"id":" "}]}
+        """.trimIndent()
+        assertEquals(listOf("big-pickle", "opencode/minimax-m2.5-free"), PiBansosExtension.parseOpenAiModels(raw))
+
+        runBlocking {
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            val extStore = PiExtensionStore(app)
+            extStore.addOrReplaceExtension(PiBansosExtension.buildExtensionItem())
+            app.getSharedPreferences("pi_provider_secrets", Context.MODE_PRIVATE)
+                .edit().clear().commit()
+
+            val vm = PiViewModel(app)
+            vm.setModelPickerOpen(true)
+            assertTrue(vm.state.value.modelPickerOpen)
+            vm.setModelPickerOpen(false)
+            assertFalse(vm.state.value.modelPickerOpen)
+
+            // Enviar prompt con pi-bansos activo y sin API key de Anthropic no debe mostrar error de Anthropic
+            vm.submit("hola")
+            var waits = 0
+            while (vm.state.value.busy && waits < 80) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                delay(25)
+                waits++
+            }
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+            assertFalse(vm.state.value.busy)
+            assertTrue(
+                vm.state.value.entries.none {
+                    it is TermEntry.SysMsg && it.text.contains("Falta la API key de Anthropic")
+                }
+            )
+            assertTrue(
+                vm.state.value.entries.any {
+                    it is TermEntry.ExtensionUiCard && it.extensionId == PiBansosExtension.EXTENSION_ID
+                }
+            )
+
+            extStore.deleteExtension(PiBansosExtension.EXTENSION_ID)
+        }
+    }
 }

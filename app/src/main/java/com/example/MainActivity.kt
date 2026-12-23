@@ -70,12 +70,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.engine.PI_MODELS
+import com.example.engine.PiBansosExtension
 import com.example.engine.PiTab
 import com.example.ui.PiViewModel
 import com.example.ui.components.AmbientAuroraAndParticles
 import com.example.ui.components.CommandPaletteOverlay
 import com.example.ui.components.DesignConsolePanel
 import com.example.ui.components.McpAndSkillsDialog
+import com.example.ui.components.ModelPickerDialog
 import com.example.ui.components.ProviderSettingsDialog
 import com.example.ui.components.SessionsDialog
 import com.example.ui.components.ToastHostOverlay
@@ -294,6 +297,7 @@ private fun PiTerminalAppShell(
                                 onCopy = vm::copyToClipboard,
                                 onToggleMode = vm::toggleMode,
                                 onCycleModel = vm::cycleModel,
+                                onOpenModelPicker = { vm.setModelPickerOpen(true) },
                                 onCycleThinking = vm::cycleThinking,
                                 onOpenProvider = { vm.setProviderDialogOpen(true) },
                                 onOpenPalette = { vm.setPaletteOpen(true) },
@@ -475,6 +479,34 @@ private fun PiTerminalAppShell(
                 onToggleSkill = vm::toggleSkill,
                 onDeleteSkill = vm::deleteSkill,
                 onDismiss = { vm.setMcpDialogOpen(false) }
+            )
+        }
+
+        // Selector cómodo de modelos (con soporte pi-bansos)
+        if (state.modelPickerOpen) {
+            val bansosEnabled = state.extensions.any {
+                it.id == PiBansosExtension.EXTENSION_ID && it.enabled
+            }
+            val modelsToShow = if (bansosEnabled) {
+                state.extProviderModels
+            } else {
+                (listOf(state.providerConfig.provider.defaultModel) + PI_MODELS).distinct()
+            }
+            ModelPickerDialog(
+                activeModel = state.activeModel,
+                models = modelsToShow,
+                bansosEnabled = bansosEnabled,
+                bansosDaemonAlive = state.bansosDaemonAlive,
+                bansosBusy = state.bansosPickerBusy,
+                providerLabel = state.providerConfig.provider.label,
+                onSelectModel = vm::selectModelFromPicker,
+                onRefreshModels = vm::refreshBansosModelsForPicker,
+                onStartDaemon = vm::startBansosDaemonForPicker,
+                onOpenLogs = {
+                    vm.setModelPickerOpen(false)
+                    vm.submit("/bansos logs")
+                },
+                onDismiss = { vm.setModelPickerOpen(false) }
             )
         }
 

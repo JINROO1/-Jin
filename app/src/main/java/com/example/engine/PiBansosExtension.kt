@@ -227,10 +227,22 @@ object PiBansosExtension {
         """.trimIndent()
     }
 
+    internal data class DaemonProbe(
+        val alive: Boolean,
+        val latencyMs: Long,
+        val models: List<String>,
+        val detail: String
+    )
+
+    private const val BANSOS_PATH_EXPORT =
+        "export HOME=/root PATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.local/bin:/root/.npm-global/bin:\$PATH\""
+
     private fun appendDaemonLog(line: String) {
+        val clean = line.trimEnd()
+        if (clean.isEmpty()) return
         synchronized(daemonLogRing) {
-            if (daemonLogRing.size >= 120) daemonLogRing.removeFirst()
-            daemonLogRing.addLast(line)
+            if (daemonLogRing.size >= 160) daemonLogRing.removeFirst()
+            daemonLogRing.addLast(clean)
         }
     }
 
@@ -245,48 +257,108 @@ object PiBansosExtension {
         return true
     }
 
-    suspend fun startManagedDaemon(launchPlan: LaunchPlan): Boolean = withContext(Dispatchers.IO) {
-        if (probeLocalDaemon().alive) return@withContext true
-        stopManagedDaemon()
-        val hasBansos = AndroidLinuxEnv.executeInRootfs(
-            launchPlan,
-            "command -v bansos >/dev/null 2>&1 && echo YES || echo NO",
-            timeoutSeconds = 12L
-        ).output.contains("YES")
-        if (!hasBansos) return@withContext false
-
-        runCatching {
-            val pb = AndroidLinuxEnv.buildRootfsProcessBuilder(launchPlan, "exec bansos start 2>&1")
-            val proc = pb.start()
-            managedDaemon.set(proc)
-            appendDaemonLog("[bansosd] iniciando bansos start en $LOCAL_DAEMON_BASE...")
-            Thread {
-                runCatching {
-                    proc.inputStream.bufferedReader().use { br ->
-                        while (true) {
-                            val line = br.readLine() ?: break
-                            appendDaemonLog(line)
-                        }
+    private fun attachLogReader(proc: Process) {
+        Thread {
+            runCatching {
+                proc.inputStream.bufferedReader().use { br ->
+                    while (true) {
+                        val line = br.readLine() ?: break
+                        appendDaemonLog(line)
                     }
                 }
-            }.apply {
-                isDaemon = true
-                start()
             }
-            for (attempt in 0 until 10) {
-                delay(400L)
-                if (probeLocalDaemon().alive) return@withContext true
-                if (!proc.isAlive) break
-            }
-            // Fallback por si bansos requiere --bg en su versión instalada
-            AndroidLinuxEnv.executeInRootfs(
+        }.apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private suspend fun tailRootfsDaemonLog(launchPlan: LaunchPlan) {
+        val tail = AndroidLinuxEnv.executeInRootfs(
+            launchPlan,
+            "tail -n 40 /tmp/bansosd.log 2>/dev/null || true",
+            timeoutSeconds = 6L,
+            maxOutputChars = 3000
+        ).output
+        if (tail.isNotBlank() && !tail.startsWith("(sin salida")) {
+            tail.lines().forEach { appendDaemonLog(it) }
+        }
+    }
+
+    suspend fun startManagedDaemon(launchPlan: LaunchPlan): Boolean = withContext(Dispatchers.IO) {
+        // Nunca matar un daemon que ya esté sano en :17070
+        if (probeLocalDaemon().alive) return@withContext true
+
+        val prev = managedDaemon.get()
+        if (prev != null && !prev.isAlive) {
+            managedDaemon.compareAndSet(prev, null)
+        }
+
+        val checkCmd = "$BANSOS_PATH_EXPORT; command -v bansos || true"
+        val bansosPath = AndroidLinuxEnv.executeInRootfs(
+            launchPlan,
+            checkCmd,
+            timeoutSeconds = 12L
+        ).output.lines().firstOrNull { it.trim().startsWith("/") }?.trim()
+        if (bansosPath.isNullOrBlank()) {
+            appendDaemonLog("[bansosd] CLI 'bansos' no encontrado en PATH")
+            return@withContext false
+        }
+
+        runCatching {
+            // Intento 1: arranque en segundo plano (--bg) redirigiendo I/O para no bloquear el pipe
+            appendDaemonLog("[bansosd] iniciando $bansosPath start --bg en $LOCAL_DAEMON_BASE...")
+            val bgCmd = "$BANSOS_PATH_EXPORT; rm -f /tmp/bansosd.log 2>/dev/null || true; " +
+                "('$bansosPath' start --bg >/tmp/bansosd.log 2>&1 </dev/null &) ; " +
+                "sleep 1; tail -n 10 /tmp/bansosd.log 2>/dev/null || true"
+            val bgRes = AndroidLinuxEnv.executeInRootfs(
                 launchPlan,
-                "bansos start --bg 2>&1 || true",
-                timeoutSeconds = 15L
+                bgCmd,
+                timeoutSeconds = 12L
             )
-            delay(600L)
+            if (bgRes.output.isNotBlank() && !bgRes.output.startsWith("(sin salida")) {
+                bgRes.output.lines().forEach { appendDaemonLog(it) }
+            }
+            // Esperar hasta 18s (Node 22 en PRoot/CHRoot puede tardar varios segundos en abrir :17070)
+            for (attempt in 0 until 36) {
+                if (probeLocalDaemon().alive) {
+                    appendDaemonLog("[bansosd] daemon respondiendo en $LOCAL_DAEMON_BASE tras intento --bg")
+                    return@withContext true
+                }
+                delay(500L)
+            }
+            tailRootfsDaemonLog(launchPlan)
+
+            // Intento 2: proceso gestionado en primer plano (para versiones sin --bg o donde el fork falla)
+            val currentManaged = managedDaemon.get()
+            if (currentManaged == null || !currentManaged.isAlive) {
+                appendDaemonLog("[bansosd] reintentando con proceso gestionado: $bansosPath start")
+                val pb = AndroidLinuxEnv.buildRootfsProcessBuilder(
+                    launchPlan,
+                    "$BANSOS_PATH_EXPORT; exec '$bansosPath' start 2>&1"
+                )
+                val proc = pb.start()
+                managedDaemon.set(proc)
+                attachLogReader(proc)
+                for (attempt in 0 until 32) {
+                    delay(500L)
+                    if (probeLocalDaemon().alive) {
+                        appendDaemonLog("[bansosd] daemon respondiendo en $LOCAL_DAEMON_BASE (proceso gestionado)")
+                        return@withContext true
+                    }
+                    // No abortar inmediatamente si el CLI se auto-daemonizó con exit 0
+                    if (!proc.isAlive && attempt >= 6) {
+                        val exit = runCatching { proc.exitValue() }.getOrDefault(-1)
+                        if (exit != 0) break
+                    }
+                }
+            }
+            tailRootfsDaemonLog(launchPlan)
             probeLocalDaemon().alive
-        }.getOrDefault(false)
+        }.getOrElse { e ->
+            appendDaemonLog("[bansosd] excepción al iniciar daemon: ${e.message}")
+            false
+        }
     }
 
     suspend fun installDependenciesAndStartDaemon(
@@ -354,7 +426,7 @@ object PiBansosExtension {
             "models" -> buildModelsResponse(withPing = false)
             "ping" -> buildModelsResponse(withPing = true)
             "refresh" -> buildRefreshResponse()
-            "use" -> buildUseResponse(arg)
+            "use" -> buildUseResponse(arg, diag, launchPlan)
             "start" -> buildStartResponse(diag, launchPlan)
             "stop" -> buildStopResponse(diag, launchPlan)
             "logs" -> buildLogsResponse()
@@ -366,30 +438,56 @@ object PiBansosExtension {
         Result.success(responseObj.toString())
     }
 
-    private data class ProbeResult(
-        val alive: Boolean,
-        val latencyMs: Long,
-        val models: List<String>,
-        val detail: String
-    )
+    internal suspend fun probeLocalDaemonSnapshot(): DaemonProbe = withContext(Dispatchers.IO) {
+        probeLocalDaemon()
+    }
 
-    private fun probeLocalDaemon(): ProbeResult {
+    private fun probeLocalDaemon(): DaemonProbe {
         val t0 = System.currentTimeMillis()
-        val healthOk = runCatching {
-            val req = Request.Builder().url("$LOCAL_DAEMON_BASE/healthz").get().build()
-            localClient.newCall(req).execute().use { it.isSuccessful }
+        // 1) Probar /v1/models primero: valida vida y obtiene el catálogo en una sola llamada
+        var modelsFromProbe: List<String>? = null
+        var alive = runCatching {
+            val req = Request.Builder().url("$LOCAL_DAEMON_BASE/v1/models").get().build()
+            localClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    modelsFromProbe = parseOpenAiModels(resp.body?.string().orEmpty())
+                    true
+                } else {
+                    resp.code in 200..499 && resp.code != 404
+                }
+            }
         }.getOrDefault(false)
-        val latency = System.currentTimeMillis() - t0
-        if (!healthOk) {
-            return ProbeResult(false, latency, emptyList(), "sin respuesta en $LOCAL_DAEMON_BASE")
+
+        // 2) Fallback a endpoints de salud alternativos si /v1/models no respondió 2xx
+        if (!alive) {
+            val healthPaths = listOf("/healthz", "/health", "/status", "/")
+            for (path in healthPaths) {
+                val ok = runCatching {
+                    val req = Request.Builder().url("$LOCAL_DAEMON_BASE$path").get().build()
+                    localClient.newCall(req).execute().use { resp ->
+                        resp.isSuccessful || resp.code in 200..399
+                    }
+                }.getOrDefault(false)
+                if (ok) {
+                    alive = true
+                    break
+                }
+            }
         }
-        val models = runCatching {
+
+        val latency = System.currentTimeMillis() - t0
+        if (!alive) {
+            return DaemonProbe(false, latency, emptyList(), "sin respuesta en $LOCAL_DAEMON_BASE")
+        }
+
+        val models = modelsFromProbe ?: runCatching {
             val req = Request.Builder().url("$LOCAL_DAEMON_BASE/v1/models").get().build()
             localClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) emptyList()
                 else parseOpenAiModels(resp.body?.string().orEmpty())
             }
         }.getOrDefault(emptyList())
+
         val statusDetail = runCatching {
             val req = Request.Builder().url("$LOCAL_DAEMON_BASE/bansos/status").get().build()
             localClient.newCall(req).execute().use { resp ->
@@ -406,10 +504,10 @@ object PiBansosExtension {
             if (statusDetail.isNotBlank()) append(" · $statusDetail")
             append(" · ${models.size} modelos")
         }
-        return ProbeResult(true, latency, models, detail)
+        return DaemonProbe(true, latency, models, detail)
     }
 
-    private fun probeOpenCodeZen(): ProbeResult {
+    private fun probeOpenCodeZen(): DaemonProbe {
         val t0 = System.currentTimeMillis()
         return runCatching {
             val req = Request.Builder()
@@ -420,18 +518,18 @@ object PiBansosExtension {
             remoteClient.newCall(req).execute().use { resp ->
                 val ms = System.currentTimeMillis() - t0
                 if (!resp.isSuccessful) {
-                    ProbeResult(false, ms, emptyList(), "HTTP ${resp.code}")
+                    DaemonProbe(false, ms, emptyList(), "HTTP ${resp.code}")
                 } else {
                     val models = parseOpenAiModels(resp.body?.string().orEmpty())
-                    ProbeResult(true, ms, models, "${models.size} modelos (${ms}ms)")
+                    DaemonProbe(true, ms, models, "${models.size} modelos (${ms}ms)")
                 }
             }
         }.getOrElse { e ->
-            ProbeResult(false, System.currentTimeMillis() - t0, emptyList(), e.message ?: "error de red")
+            DaemonProbe(false, System.currentTimeMillis() - t0, emptyList(), e.message ?: "error de red")
         }
     }
 
-    private fun probeKiloCodeFree(): ProbeResult {
+    private fun probeKiloCodeFree(): DaemonProbe {
         val t0 = System.currentTimeMillis()
         return runCatching {
             val req = Request.Builder()
@@ -442,7 +540,7 @@ object PiBansosExtension {
             remoteClient.newCall(req).execute().use { resp ->
                 val ms = System.currentTimeMillis() - t0
                 if (!resp.isSuccessful) {
-                    ProbeResult(false, ms, emptyList(), "HTTP ${resp.code}")
+                    DaemonProbe(false, ms, emptyList(), "HTTP ${resp.code}")
                 } else {
                     val root = JSONObject(resp.body?.string().orEmpty())
                     val arr = root.optJSONArray("data") ?: JSONArray()
@@ -455,15 +553,15 @@ object PiBansosExtension {
                         val isFree = id.endsWith(":free") || (promptPrice != null && promptPrice == 0.0)
                         if (id.isNotEmpty() && isFree) freeIds += id
                     }
-                    ProbeResult(true, ms, freeIds, "${freeIds.size} gratis (${ms}ms)")
+                    DaemonProbe(true, ms, freeIds, "${freeIds.size} gratis (${ms}ms)")
                 }
             }
         }.getOrElse { e ->
-            ProbeResult(false, System.currentTimeMillis() - t0, emptyList(), e.message ?: "error de red")
+            DaemonProbe(false, System.currentTimeMillis() - t0, emptyList(), e.message ?: "error de red")
         }
     }
 
-    private fun parseOpenAiModels(raw: String): List<String> {
+    internal fun parseOpenAiModels(raw: String): List<String> {
         val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return emptyList()
         val arr = obj.optJSONArray("data") ?: return emptyList()
         return (0 until arr.length())
@@ -471,34 +569,48 @@ object PiBansosExtension {
             .distinct()
     }
 
+    internal fun buildModelSelectionActions(models: List<String>, limit: Int = 12): List<PiExtWidgetAction> {
+        val chips = models.distinct().take(limit).map { model ->
+            val short = if (model.length > 22) model.substringAfterLast('/').take(22) else model
+            PiExtWidgetAction(short, "/bansos use $model", "pri")
+        }.toMutableList()
+        chips += PiExtWidgetAction("abrir selector", "/model", "green")
+        chips += PiExtWidgetAction("refrescar", "/bansos refresh", "cyan")
+        return chips
+    }
+
     private fun buildStatusResponse(unknownSub: String? = null): JSONObject {
         val local = probeLocalDaemon()
-        val zen = probeOpenCodeZen()
-        val accent = if (local.alive) "green" else if (zen.alive) "cyan" else "amber"
-        val badge = if (local.alive) "daemon ON" else if (zen.alive) "zen online" else "offline"
+        val accent = if (local.alive) "green" else "amber"
+        val badge = if (local.alive) "daemon ON" else "daemon off"
         val rows = listOf(
-            PiExtWidgetRow("bansosd (:17070)", if (local.alive) "✔ ${local.detail}" else "○ inactivo (usa /bansos start)", if (local.alive) "green" else "amber"),
-            PiExtWidgetRow("opencode zen", if (zen.alive) "✔ ${zen.detail}" else "✖ ${zen.detail}", if (zen.alive) "green" else "red"),
+            PiExtWidgetRow(
+                "bansosd (:17070)",
+                if (local.alive) "✔ ${local.detail}" else "○ inactivo (usa /bansos start)",
+                if (local.alive) "green" else "amber"
+            ),
+            PiExtWidgetRow("modelos", if (local.alive) "${local.models.size} disponibles" else "inicia daemon para listar", if (local.alive) "cyan" else "dim"),
             PiExtWidgetRow("endpoint local", "$LOCAL_DAEMON_BASE/v1/chat/completions", "pri")
         )
         val note = if (unknownSub != null) "Subcomando desconocido '$unknownSub'. " else ""
-        val body = "${note}Comandos: /bansos status · models · ping · use · start · refresh · doctor"
+        val body = "${note}Comandos: /bansos status · models · ping · use · start · logs · refresh · doctor"
         return buildUiResult(
-            text = "pi-bansos · $badge | daemon=${local.detail} | zen=${zen.detail}",
-            pillLabel = if (local.alive) "bansos:ON" else "bansos",
+            text = "pi-bansos · $badge | daemon=${local.detail}",
+            pillLabel = if (local.alive) "bansos:ON" else "bansos:off",
             pillAccent = accent,
             widget = buildMainWidget(badge, accent, rows),
             card = ExtUiCardSpec(
                 title = "Estado de pi-bansos",
-                subtitle = "Router de modelos gratuitos sin API key",
+                subtitle = "Router local de modelos gratuitos (:17070)",
                 badge = badge,
                 accent = accent,
                 body = body,
                 rows = rows,
                 actions = listOf(
                     PiExtWidgetAction("ver modelos", "/bansos models", "pri"),
-                    PiExtWidgetAction("activar proveedor", "/bansos use", "green"),
-                    PiExtWidgetAction("iniciar daemon", "/bansos start", "amber")
+                    PiExtWidgetAction("abrir selector", "/model", "cyan"),
+                    PiExtWidgetAction("activar", "/bansos use", "green"),
+                    PiExtWidgetAction(if (local.alive) "refrescar" else "iniciar daemon", if (local.alive) "/bansos refresh" else "/bansos start", "amber")
                 )
             )
         )
@@ -510,30 +622,25 @@ object PiBansosExtension {
         val rows = mutableListOf<PiExtWidgetRow>()
         val extModels = local.models.distinct()
         if (local.alive) {
-            val preview = extModels.take(8).joinToString(", ").ifBlank { "auto" }
-            rows += PiExtWidgetRow("bansosd :17070 (${local.latencyMs}ms)", "${extModels.size} · $preview", "green")
+            rows += PiExtWidgetRow("bansosd :17070 (${local.latencyMs}ms)", "${extModels.size} modelos", "green")
         } else {
             rows += PiExtWidgetRow("bansosd :17070", "inactivo (ejecuta /bansos start)", "amber")
         }
 
         val body = when {
-            !local.alive -> "El daemon local bansos-router (:17070) no está activo. Inicia el daemon con /bansos start para cargar y usar únicamente los modelos que ofrece la extensión."
-            extModels.isEmpty() -> "Daemon bansos-router activo, pero no devolvió modelos en /v1/models todavía. Prueba /bansos refresh."
-            else -> extModels.take(24).joinToString("\n") { "• $it" } +
-                if (extModels.size > 24) "\n… y ${extModels.size - 24} más" else ""
+            !local.alive -> "El daemon local bansos-router (:17070) no está activo. Toca «iniciar daemon» o «abrir selector» para arrancarlo."
+            extModels.isEmpty() -> "Daemon bansos-router activo, pero no devolvió modelos en /v1/models todavía. Prueba «refrescar»."
+            else -> "Toca cualquier modelo para activarlo sin reiniciar el daemon:"
         }
-        val firstModel = extModels.firstOrNull() ?: "auto"
         val title = if (withPing) "Ping de daemon pi-bansos" else "Modelos de la extensión pi-bansos"
         val badge = if (local.alive) "${extModels.size} modelos" else "daemon off"
         val accent = if (local.alive && extModels.isNotEmpty()) "green" else "amber"
         val actions = if (local.alive) {
-            listOf(
-                PiExtWidgetAction("usar $firstModel", "/bansos use $firstModel", "green"),
-                PiExtWidgetAction("refrescar", "/bansos refresh", "cyan")
-            )
+            buildModelSelectionActions(extModels)
         } else {
             listOf(
                 PiExtWidgetAction("iniciar daemon", "/bansos start", "green"),
+                PiExtWidgetAction("ver logs", "/bansos logs", "cyan"),
                 PiExtWidgetAction("doctor", "/bansos doctor", "violet")
             )
         }
@@ -570,40 +677,49 @@ object PiBansosExtension {
             ui.put(
                 "notify",
                 JSONObject()
-                    .put("message", if (refreshedLocal) "bansosd refrescado (${ms}ms)" else "catálogos remotos refrescados (${ms}ms)")
+                    .put("message", if (refreshedLocal) "bansosd refrescado (${ms}ms)" else "modelos actualizados (${ms}ms)")
                     .put("icon", "↻")
             )
         }
         return res
     }
 
-    private fun buildUseResponse(arg: String): JSONObject {
-        val local = probeLocalDaemon()
+    private suspend fun buildUseResponse(arg: String, diag: LinuxEnvDiagnostics, launchPlan: LaunchPlan?): JSONObject {
+        var local = probeLocalDaemon()
         val requested = arg.trim().split(Regex("\\s+")).firstOrNull { it.isNotBlank() && !it.equals("local", ignoreCase = true) }
+
+        // Si el daemon no responde todavía, arrancarlo automáticamente sin matar procesos sanos
+        if (!local.alive && diag.rootfsInstalled && launchPlan != null) {
+            val started = startManagedDaemon(launchPlan)
+            if (started) {
+                local = probeLocalDaemon()
+            }
+        }
 
         if (!local.alive) {
             val rows = listOf(
-                PiExtWidgetRow("bansosd (:17070)", "○ inactivo", "amber"),
-                PiExtWidgetRow("acción requerida", "ejecuta /bansos start para iniciar la extensión", "pri")
+                PiExtWidgetRow("bansosd (:17070)", "○ no respondió tras intento de arranque", "amber"),
+                PiExtWidgetRow("último log", recentDaemonLogs().lines().lastOrNull().orEmpty().take(120), "dim")
             )
             return buildUiResult(
-                text = "Daemon bansos-router (:17070) no activo. Inicia el daemon con /bansos start antes de activar los modelos de la extensión.",
+                text = "Daemon bansos-router (:17070) no activo.\n${recentDaemonLogs()}",
                 pillLabel = "bansos:off",
                 pillAccent = "amber",
                 widget = buildMainWidget("daemon off", "amber", rows),
                 card = ExtUiCardSpec(
-                    title = "Daemon pi-bansos no iniciado",
+                    title = "Daemon pi-bansos no respondió",
                     subtitle = LOCAL_DAEMON_BASE,
-                    badge = "⚠ inactivo",
+                    badge = "revisar logs",
                     accent = "amber",
-                    body = "Para evitar errores HTTP 401 con credenciales inválidas, no se cambia el proveedor hasta que el daemon local bansos-router (:17070) esté activo.",
+                    body = recentDaemonLogs().takeLast(1200),
                     rows = rows,
                     actions = listOf(
-                        PiExtWidgetAction("iniciar daemon", "/bansos start", "green"),
+                        PiExtWidgetAction("reintentar", "/bansos start", "green"),
+                        PiExtWidgetAction("ver logs", "/bansos logs", "pri"),
                         PiExtWidgetAction("doctor", "/bansos doctor", "violet")
                     )
                 ),
-                notify = ExtUiNotify("Inicia bansosd primero (/bansos start)", "⚠", isWarning = true)
+                notify = ExtUiNotify("bansosd no respondió (:17070)", "⚠", isWarning = true)
             )
         }
 
@@ -625,7 +741,7 @@ object PiBansosExtension {
         val note = if (requested != null && !offeredModels.contains(requested) && local.models.isNotEmpty()) {
             "El modelo «$requested» no está en la lista del daemon; se activó «$pickedModel»."
         } else {
-            "Conectado al daemon local bansos-router (:17070). Solo se muestran los modelos ofrecidos por la extensión."
+            "Conectado al daemon local bansos-router (:17070). Toca «cambiar modelo» para elegir cómodamente."
         }
         return buildUiResult(
             text = "Extensión pi-bansos activada ($pickedModel) → $endpoint",
@@ -640,6 +756,7 @@ object PiBansosExtension {
                 body = note,
                 rows = rows,
                 actions = listOf(
+                    PiExtWidgetAction("cambiar modelo", "/model", "green"),
                     PiExtWidgetAction("ver modelos", "/bansos models", "pri"),
                     PiExtWidgetAction("estado", "/bansos status", "cyan")
                 )
@@ -683,7 +800,7 @@ object PiBansosExtension {
             )
         }
 
-        val checkCmd = "if command -v bansos >/dev/null 2>&1; then echo BANSOS_CLI_OK; " +
+        val checkCmd = "$BANSOS_PATH_EXPORT; if command -v bansos >/dev/null 2>&1; then echo BANSOS_CLI_OK; " +
             "elif command -v npm >/dev/null 2>&1; then echo NPM_READY; else echo NO_NODE; fi"
         val res = AndroidLinuxEnv.executeInRootfs(launchPlan, checkCmd, timeoutSeconds = 20L)
         val out = res.output.trim()

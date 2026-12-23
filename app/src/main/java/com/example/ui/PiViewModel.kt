@@ -202,6 +202,34 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             refreshMcpTools(silent = true)
         }
 
+        if (savedExtensions.any { it.id == PiBansosExtension.EXTENSION_ID && it.enabled }) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val probe = PiBansosExtension.probeLocalDaemonSnapshot()
+                if (probe.alive) {
+                    val models = probe.models.distinct().ifEmpty { listOf("auto") }
+                    val needsAutoSwitch = savedProvider.provider.requiresKey && !savedKeyReady
+                    val nextCfg = if (needsAutoSwitch) {
+                        val picked = models.firstOrNull() ?: "auto"
+                        val updated = savedProvider.copy(
+                            provider = PiProvider.CUSTOM,
+                            model = picked,
+                            baseUrl = "${PiBansosExtension.LOCAL_DAEMON_BASE}/v1/chat/completions"
+                        )
+                        keyStore.saveProviderConfig(updated)
+                        updated
+                    } else savedProvider
+                    _state.update {
+                        it.copy(
+                            bansosDaemonAlive = true,
+                            extProviderModels = if (needsAutoSwitch || it.providerConfig.baseUrl.startsWith(PiBansosExtension.LOCAL_DAEMON_BASE)) models else it.extProviderModels,
+                            providerConfig = nextCfg,
+                            providerKeyReady = if (needsAutoSwitch) true else it.providerKeyReady
+                        )
+                    }
+                }
+            }
+        }
+
         viewModelScope.launch {
             while (true) {
                 delay(1000L)
@@ -831,7 +859,8 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                 extensions = next,
                 providerConfig = nextProvider,
                 providerKeyReady = keyReady,
-                extProviderModels = nextExtModels
+                extProviderModels = nextExtModels,
+                bansosDaemonAlive = if (!enabled && id == PiBansosExtension.EXTENSION_ID) false else it.bansosDaemonAlive
             )
         }
         syncExtensionUi(next)
@@ -858,7 +887,8 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                 extensions = next,
                 providerConfig = nextProvider,
                 providerKeyReady = keyReady,
-                extProviderModels = nextExtModels
+                extProviderModels = nextExtModels,
+                bansosDaemonAlive = if (id == PiBansosExtension.EXTENSION_ID) false else it.bansosDaemonAlive
             )
         }
         syncExtensionUi(next)
@@ -916,6 +946,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                     providerConfig = updated,
                     providerKeyReady = keyReady,
                     extProviderModels = extModels,
+                    bansosDaemonAlive = if (ov.baseUrl.startsWith(PiBansosExtension.LOCAL_DAEMON_BASE)) true else it.bansosDaemonAlive,
                     modelIndex = nextIdx
                 )
             }
@@ -1028,6 +1059,121 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             else "modo build — ejecución ágil",
             "●"
         )
+    }
+
+    private fun isBansosExtensionEnabled(): Boolean =
+        _state.value.extensions.any { it.id == PiBansosExtension.EXTENSION_ID && it.enabled }
+
+    fun setModelPickerOpen(open: Boolean) {
+        _state.update { it.copy(modelPickerOpen = open) }
+        if (open) {
+            PiSoundSynth.tick()
+            if (isBansosExtensionEnabled()) {
+                refreshBansosModelsForPicker()
+            }
+        }
+    }
+
+    fun refreshBansosModelsForPicker() {
+        if (!isBansosExtensionEnabled()) return
+        viewModelScope.launch {
+            _state.update { it.copy(bansosPickerBusy = true) }
+            val probe = PiBansosExtension.probeLocalDaemonSnapshot()
+            _state.update { st ->
+                st.copy(
+                    bansosPickerBusy = false,
+                    bansosDaemonAlive = probe.alive,
+                    extProviderModels = if (probe.alive) probe.models.distinct().ifEmpty { listOf("auto") } else st.extProviderModels
+                )
+            }
+        }
+    }
+
+    fun startBansosDaemonForPicker() {
+        if (!isBansosExtensionEnabled()) return
+        val diag = _state.value.envDiagnostics ?: AndroidLinuxEnv.inspect(getApplication(), _state.value.distro)
+        val plan = _state.value.launchPlan
+        if (!diag.rootfsInstalled || plan == null) {
+            showToast("instala primero Linux en «entorno»", "⚠", isWarning = true)
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(bansosPickerBusy = true) }
+            val started = PiBansosExtension.startManagedDaemon(plan)
+            val probe = PiBansosExtension.probeLocalDaemonSnapshot()
+            val alive = started || probe.alive
+            val models = if (alive) probe.models.distinct().ifEmpty { listOf("auto") } else emptyList()
+            _state.update { st ->
+                st.copy(
+                    bansosPickerBusy = false,
+                    bansosDaemonAlive = alive,
+                    extProviderModels = if (alive) models else st.extProviderModels
+                )
+            }
+            if (alive) {
+                PiSoundSynth.chime()
+                showToast("daemon bansosd activo (${models.size} modelos)", "⚡")
+            } else {
+                PiSoundSynth.err()
+                showToast("bansosd no respondió — revisa logs", "⚠", isWarning = true)
+            }
+        }
+    }
+
+    fun selectModelFromPicker(model: String) {
+        val target = model.trim()
+        if (target.isEmpty()) return
+        if (isBansosExtensionEnabled()) {
+            viewModelScope.launch {
+                _state.update { it.copy(bansosPickerBusy = true) }
+                var probe = PiBansosExtension.probeLocalDaemonSnapshot()
+                if (!probe.alive) {
+                    val diag = _state.value.envDiagnostics ?: AndroidLinuxEnv.inspect(getApplication(), _state.value.distro)
+                    val plan = _state.value.launchPlan
+                    if (diag.rootfsInstalled && plan != null) {
+                        val started = PiBansosExtension.startManagedDaemon(plan)
+                        if (started) probe = PiBansosExtension.probeLocalDaemonSnapshot()
+                    }
+                }
+                if (!probe.alive) {
+                    _state.update { it.copy(bansosPickerBusy = false, bansosDaemonAlive = false) }
+                    PiSoundSynth.err()
+                    showToast("bansosd no respondió (:17070) — revisa logs", "⚠", isWarning = true)
+                    return@launch
+                }
+                val models = probe.models.distinct().ifEmpty { listOf(target) }
+                val chosen = if (target in models) target else models.first()
+                val endpoint = "${PiBansosExtension.LOCAL_DAEMON_BASE}/v1/chat/completions"
+                val updated = _state.value.providerConfig.copy(
+                    provider = PiProvider.CUSTOM,
+                    model = chosen,
+                    baseUrl = endpoint
+                )
+                keyStore.saveProviderConfig(updated)
+                val idx = models.indexOf(chosen).coerceAtLeast(0)
+                _state.update {
+                    it.copy(
+                        providerConfig = updated,
+                        providerKeyReady = true,
+                        extProviderModels = models,
+                        modelIndex = idx,
+                        bansosDaemonAlive = true,
+                        bansosPickerBusy = false,
+                        modelPickerOpen = false
+                    )
+                }
+                PiSoundSynth.ok()
+                showToast("modelo pi-bansos: $chosen", "⚡")
+            }
+        } else {
+            val pool = _state.value.extProviderModels.ifEmpty { PI_MODELS }
+            val updated = _state.value.providerConfig.copy(model = target)
+            keyStore.saveProviderConfig(updated)
+            val idx = pool.indexOf(target).takeIf { it >= 0 } ?: _state.value.modelIndex
+            _state.update { it.copy(providerConfig = updated, modelIndex = idx, modelPickerOpen = false) }
+            PiSoundSynth.ok()
+            showToast("modelo: $target", "◉")
+        }
     }
 
     fun cycleModel() {
@@ -1830,24 +1976,10 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             "/model" -> {
-                val pool = _state.value.extProviderModels.ifEmpty { PI_MODELS }
-                val sourceLabel = if (_state.value.extProviderModels.isNotEmpty()) "extensión" else "presets"
                 if (arg.isBlank()) {
-                    val list = pool.joinToString(" · ")
-                    appendEntry(TermEntry.SysMsg(uid(), "modelo actual: ${_state.value.activeModel} | $sourceLabel: $list — uso: /model <id>"))
+                    setModelPickerOpen(true)
                 } else {
-                    val target = arg.trim()
-                    if (_state.value.extProviderModels.isNotEmpty() && target !in _state.value.extProviderModels) {
-                        appendEntry(TermEntry.SysMsg(uid(), "modelo '$target' no está en los ofrecidos por la extensión: ${pool.joinToString(" · ")}", isError = true))
-                    } else {
-                        val updated = _state.value.providerConfig.copy(model = target)
-                        keyStore.saveProviderConfig(updated)
-                        val idx = pool.indexOf(target).takeIf { it >= 0 } ?: _state.value.modelIndex
-                        _state.update { it.copy(providerConfig = updated, modelIndex = idx) }
-                        PiSoundSynth.ok()
-                        appendEntry(TermEntry.SysMsg(uid(), "modelo activo: $target"))
-                        showToast("modelo: $target", "◉")
-                    }
+                    selectModelFromPicker(arg.trim())
                 }
             }
             "/thinking" -> {
@@ -2128,28 +2260,93 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         if (_state.value.contextPercent >= 85 && conversationHistory.size > 4 && !_state.value.compacted) {
             compactSessionInternal(auto = true)
         }
-        val cfg = _state.value.providerConfig
-        val url = cfg.baseUrl.trim().ifBlank { cfg.provider.defaultBaseUrl }
-        val apiKey = withContext(Dispatchers.IO) { runCatching { keyStore.loadApiKey(cfg.provider.key) }.getOrDefault("") }
+        var cfg = _state.value.providerConfig
+        var url = cfg.baseUrl.trim().ifBlank { cfg.provider.defaultBaseUrl }
+        var apiKey = withContext(Dispatchers.IO) { runCatching { keyStore.loadApiKey(cfg.provider.key) }.getOrDefault("") }
         if (!url.startsWith("https://") && !url.startsWith("http://")) {
             appendEntry(TermEntry.SysMsg(uid(), "URL base inválida: debe iniciar con http:// o https://", isError = true))
             PiSoundSynth.err()
             return
         }
-        if (cfg.provider.requiresKey && apiKey.isBlank()) {
+        val diag = _state.value.envDiagnostics ?: withContext(Dispatchers.IO) { AndroidLinuxEnv.inspect(getApplication(), _state.value.distro) }
+
+        val thinkId = uid()
+        val needsBansosDaemon = isBansosExtensionEnabled() && (
+            (cfg.provider.requiresKey && apiKey.isBlank()) ||
+                url.startsWith(PiBansosExtension.LOCAL_DAEMON_BASE)
+            )
+        if (needsBansosDaemon) {
+            appendEntry(TermEntry.ThinkLine(id = thinkId, label = "conectando con extensión pi-bansos…", done = false))
+            var probe = PiBansosExtension.probeLocalDaemonSnapshot()
+            if (!probe.alive) {
+                val plan = _state.value.launchPlan
+                if (diag.rootfsInstalled && plan != null) {
+                    updateThink(thinkId, "iniciando daemon pi-bansos (:17070)…", false)
+                    val started = PiBansosExtension.startManagedDaemon(plan)
+                    if (started) {
+                        probe = PiBansosExtension.probeLocalDaemonSnapshot()
+                    }
+                }
+            }
+            if (!probe.alive) {
+                updateThink(thinkId, "daemon pi-bansos no respondió", true)
+                _state.update { it.copy(bansosDaemonAlive = false) }
+                val logs = PiBansosExtension.recentDaemonLogs().takeLast(1200)
+                appendEntry(
+                    TermEntry.ExtensionUiCard(
+                        id = uid(),
+                        extensionId = PiBansosExtension.EXTENSION_ID,
+                        extensionName = PiBansosExtension.EXTENSION_NAME,
+                        title = "No se pudo conectar con pi-bansos",
+                        subtitle = PiBansosExtension.LOCAL_DAEMON_BASE,
+                        badge = "daemon off",
+                        accent = "amber",
+                        body = "No se solicitó API key porque tienes pi-bansos activo, pero el daemon local (:17070) no respondió.\n$logs",
+                        rows = emptyList(),
+                        actions = listOf(
+                            com.example.engine.PiExtWidgetAction("iniciar daemon", "/bansos start", "green"),
+                            com.example.engine.PiExtWidgetAction("ver logs", "/bansos logs", "pri"),
+                            com.example.engine.PiExtWidgetAction("doctor", "/bansos doctor", "violet")
+                        )
+                    )
+                )
+                PiSoundSynth.err()
+                showToast("daemon pi-bansos no respondió (:17070)", "⚠", isWarning = true)
+                return
+            }
+            val models = probe.models.distinct().ifEmpty { listOf("auto") }
+            val pickedModel = if (cfg.model in models) cfg.model else models.first()
+            val endpoint = "${PiBansosExtension.LOCAL_DAEMON_BASE}/v1/chat/completions"
+            cfg = cfg.copy(
+                provider = PiProvider.CUSTOM,
+                model = pickedModel,
+                baseUrl = endpoint
+            )
+            apiKey = ""
+            keyStore.saveProviderConfig(cfg)
+            _state.update {
+                it.copy(
+                    providerConfig = cfg,
+                    providerKeyReady = true,
+                    extProviderModels = models,
+                    modelIndex = models.indexOf(pickedModel).coerceAtLeast(0),
+                    bansosDaemonAlive = true
+                )
+            }
+        } else if (cfg.provider.requiresKey && apiKey.isBlank()) {
             appendEntry(TermEntry.SysMsg(uid(), "Falta la API key de ${cfg.provider.label}. Configúrala con /provider (botón API) o elige Ollama local.", isError = true))
             PiSoundSynth.err()
             showToast("configura tu API key en «API»", "⚠", isWarning = true)
             return
+        } else {
+            appendEntry(TermEntry.ThinkLine(id = thinkId, label = "conectando (SSE) con ${cfg.provider.label}…", done = false))
         }
 
-        val diag = _state.value.envDiagnostics ?: withContext(Dispatchers.IO) { AndroidLinuxEnv.inspect(getApplication(), _state.value.distro) }
         conversationHistory.add(AgentConversationMessage("user", userText))
         withContext(Dispatchers.IO) { persistCurrentSession() }
         PiBackgroundService.updateStatus(getApplication(), "Agente Pi (${_state.value.activeModel})…")
 
-        val thinkId = uid()
-        appendEntry(TermEntry.ThinkLine(id = thinkId, label = "conectando (SSE) con ${cfg.provider.label}…", done = false))
+        updateThink(thinkId, "conectando (SSE) con ${cfg.model}…", false)
         val toolIdByCallId = mutableMapOf<String, String>()
         val streamEntryId = mutableMapOf<String, String>()
         var todoCardId: String? = null

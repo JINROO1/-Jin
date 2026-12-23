@@ -376,4 +376,15 @@ class PiEngineUnitTest {
         assertTrue(chrootPlan.args[1].contains("exec chroot"))
         assertTrue(chrootPlan.args[1].contains("/bin/sh -l"))
     }
+
+    @Test
+    fun bansosModelActions_produceTappableChips() {
+        val models = listOf("big-pickle", "opencode/minimax-m2.5-free", "big-pickle")
+        val actions = com.example.engine.PiBansosExtension.buildModelSelectionActions(models)
+        assertEquals(4, actions.size)
+        assertTrue(actions.any { it.cmd == "/bansos use big-pickle" })
+        assertTrue(actions.any { it.cmd == "/bansos use opencode/minimax-m2.5-free" })
+        assertTrue(actions.any { it.cmd == "/model" })
+        assertTrue(actions.any { it.cmd == "/bansos refresh" })
+    }
 }

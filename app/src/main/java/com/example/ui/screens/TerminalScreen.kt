@@ -108,6 +108,7 @@ fun TerminalScreen(
     onCopy: (String, String) -> Unit,
     onToggleMode: () -> Unit,
     onCycleModel: () -> Unit,
+    onOpenModelPicker: () -> Unit = onCycleModel,
     onCycleThinking: () -> Unit = {},
     onOpenProvider: () -> Unit = {},
     onOpenPalette: () -> Unit,
@@ -685,18 +686,26 @@ fun TerminalScreen(
                             color = modeColor
                         )
                     }
-                    Text(
-                        text = state.activeModel,
-                        fontFamily = JetBrainsMonoFamily,
-                        fontSize = 10.5.sp,
-                        color = palette.dim,
-                        maxLines = 1,
-                        softWrap = false,
+                    Box(
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
-                            .clickable(onClick = onCycleModel)
-                            .padding(vertical = 4.dp)
-                    )
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(palette.pri.copy(alpha = 0.08f))
+                            .border(1.dp, palette.pri.copy(alpha = 0.30f), RoundedCornerShape(6.dp))
+                            .clickable(onClick = onOpenModelPicker)
+                            .testTag("status_model_pill")
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "${state.activeModel} ▾",
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 10.5.sp,
+                            color = palette.priBright,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                     val thinkLvl = state.providerConfig.thinkingLevel.ifBlank { "off" }
                     val thinkActive = thinkLvl != "off"
                     Text(
