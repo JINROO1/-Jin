@@ -50,14 +50,6 @@ enum class PiProvider(
         requiresKey = false,
         wireFormat = "openai"
     ),
-    BANSOS(
-        key = "bansos",
-        label = "Bansos Router (Gratis)",
-        defaultBaseUrl = "http://127.0.0.1:17070/v1/chat/completions",
-        defaultModel = "auto",
-        requiresKey = false,
-        wireFormat = "openai"
-    ),
     CUSTOM(
         key = "custom",
         label = "Custom OpenAI-compat",

@@ -506,56 +506,50 @@ object PiBansosExtension {
 
     private fun buildModelsResponse(withPing: Boolean): JSONObject {
         val local = probeLocalDaemon()
-        val zen = probeOpenCodeZen()
-        val kilo = probeKiloCodeFree()
 
         val rows = mutableListOf<PiExtWidgetRow>()
+        val extModels = local.models.distinct()
         if (local.alive) {
-            val preview = local.models.take(8).joinToString(", ").ifBlank { "auto" }
-            rows += PiExtWidgetRow("daemon :17070 (${local.latencyMs}ms)", "${local.models.size} · $preview", "green")
+            val preview = extModels.take(8).joinToString(", ").ifBlank { "auto" }
+            rows += PiExtWidgetRow("bansosd :17070 (${local.latencyMs}ms)", "${extModels.size} · $preview", "green")
         } else {
-            rows += PiExtWidgetRow("daemon :17070", "inactivo (usa /bansos start en PRoot)", "amber")
-        }
-        if (zen.alive) {
-            val preview = zen.models.take(8).joinToString(", ").ifBlank { "(vacío)" }
-            rows += PiExtWidgetRow("opencode zen (${zen.latencyMs}ms)", "${zen.models.size} · $preview", "cyan")
-        } else {
-            rows += PiExtWidgetRow("opencode zen", zen.detail, "red")
-        }
-        if (kilo.alive) {
-            val preview = kilo.models.take(6).joinToString(", ").ifBlank { "(ninguno gratis)" }
-            rows += PiExtWidgetRow("kilocode free (${kilo.latencyMs}ms)", "${kilo.models.size} · $preview", "violet")
-        } else {
-            rows += PiExtWidgetRow("kilocode free", kilo.detail, "red")
+            rows += PiExtWidgetRow("bansosd :17070", "inactivo (ejecuta /bansos start)", "amber")
         }
 
-        val allModels = (local.models + zen.models + kilo.models).distinct()
-        val firstModel = local.models.firstOrNull() ?: zen.models.firstOrNull() ?: "auto"
-        val body = if (allModels.isEmpty()) {
-            "No se obtuvieron modelos ahora mismo. Revisa conexión o inicia bansosd en Linux."
-        } else {
-            allModels.take(24).joinToString("\n") { "• $it" } +
-                if (allModels.size > 24) "\n… y ${allModels.size - 24} más" else ""
+        val body = when {
+            !local.alive -> "El daemon local bansos-router (:17070) no está activo. Inicia el daemon con /bansos start para cargar y usar únicamente los modelos que ofrece la extensión."
+            extModels.isEmpty() -> "Daemon bansos-router activo, pero no devolvió modelos en /v1/models todavía. Prueba /bansos refresh."
+            else -> extModels.take(24).joinToString("\n") { "• $it" } +
+                if (extModels.size > 24) "\n… y ${extModels.size - 24} más" else ""
         }
-        val title = if (withPing) "Ping de upstreams pi-bansos" else "Catálogo gratuito pi-bansos"
-        val badge = "${allModels.size} modelos"
-        val accent = if (allModels.isNotEmpty()) "green" else "amber"
+        val firstModel = extModels.firstOrNull() ?: "auto"
+        val title = if (withPing) "Ping de daemon pi-bansos" else "Modelos de la extensión pi-bansos"
+        val badge = if (local.alive) "${extModels.size} modelos" else "daemon off"
+        val accent = if (local.alive && extModels.isNotEmpty()) "green" else "amber"
+        val actions = if (local.alive) {
+            listOf(
+                PiExtWidgetAction("usar $firstModel", "/bansos use $firstModel", "green"),
+                PiExtWidgetAction("refrescar", "/bansos refresh", "cyan")
+            )
+        } else {
+            listOf(
+                PiExtWidgetAction("iniciar daemon", "/bansos start", "green"),
+                PiExtWidgetAction("doctor", "/bansos doctor", "violet")
+            )
+        }
         return buildUiResult(
             text = "$title ($badge)\n$body",
-            pillLabel = if (local.alive) "bansos:${local.models.size}" else "zen:${zen.models.size}",
+            pillLabel = if (local.alive) "bansos:${extModels.size}" else "bansos:off",
             pillAccent = accent,
-            widget = buildMainWidget(badge, accent, rows.take(2)),
+            widget = buildMainWidget(badge, accent, rows),
             card = ExtUiCardSpec(
                 title = title,
-                subtitle = if (withPing) "Latencias medidas en tiempo real" else "Modelos live en local + OpenCode Zen + KiloCode",
+                subtitle = if (withPing) "Latencia medida contra bansosd (:17070)" else "Solo modelos ofrecidos por el daemon pi-bansos",
                 badge = badge,
                 accent = accent,
                 body = body,
                 rows = rows,
-                actions = listOf(
-                    PiExtWidgetAction("usar $firstModel", "/bansos use $firstModel", "green"),
-                    PiExtWidgetAction("refrescar", "/bansos refresh", "cyan")
-                )
+                actions = actions
             )
         )
     }
@@ -585,30 +579,56 @@ object PiBansosExtension {
 
     private fun buildUseResponse(arg: String): JSONObject {
         val local = probeLocalDaemon()
-        val zen = if (local.alive) ProbeResult(false, 0, emptyList(), "") else probeOpenCodeZen()
-        val tokens = arg.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
-        val forceZen = tokens.any { it.equals("zen", ignoreCase = true) }
-        val explicitModel = tokens.firstOrNull { !it.equals("zen", ignoreCase = true) && !it.equals("local", ignoreCase = true) }
+        val requested = arg.trim().split(Regex("\\s+")).firstOrNull { it.isNotBlank() && !it.equals("local", ignoreCase = true) }
 
-        val useLocal = !forceZen && local.alive
-        val endpoint = if (useLocal) "$LOCAL_DAEMON_BASE/v1/chat/completions" else OPENCODE_ZEN_CHAT_URL
-        val pickedModel = explicitModel
-            ?: (if (useLocal) local.models.firstOrNull() else zen.models.firstOrNull())
-            ?: "auto"
+        if (!local.alive) {
+            val rows = listOf(
+                PiExtWidgetRow("bansosd (:17070)", "○ inactivo", "amber"),
+                PiExtWidgetRow("acción requerida", "ejecuta /bansos start para iniciar la extensión", "pri")
+            )
+            return buildUiResult(
+                text = "Daemon bansos-router (:17070) no activo. Inicia el daemon con /bansos start antes de activar los modelos de la extensión.",
+                pillLabel = "bansos:off",
+                pillAccent = "amber",
+                widget = buildMainWidget("daemon off", "amber", rows),
+                card = ExtUiCardSpec(
+                    title = "Daemon pi-bansos no iniciado",
+                    subtitle = LOCAL_DAEMON_BASE,
+                    badge = "⚠ inactivo",
+                    accent = "amber",
+                    body = "Para evitar errores HTTP 401 con credenciales inválidas, no se cambia el proveedor hasta que el daemon local bansos-router (:17070) esté activo.",
+                    rows = rows,
+                    actions = listOf(
+                        PiExtWidgetAction("iniciar daemon", "/bansos start", "green"),
+                        PiExtWidgetAction("doctor", "/bansos doctor", "violet")
+                    )
+                ),
+                notify = ExtUiNotify("Inicia bansosd primero (/bansos start)", "⚠", isWarning = true)
+            )
+        }
+
+        val offeredModels = local.models.distinct().ifEmpty { listOf("auto") }
+        val pickedModel = when {
+            requested != null && offeredModels.contains(requested) -> requested
+            requested != null && local.models.isEmpty() -> requested
+            else -> offeredModels.first()
+        }
+        val endpoint = "$LOCAL_DAEMON_BASE/v1/chat/completions"
 
         val rows = listOf(
-            PiExtWidgetRow("proveedor", PiProvider.BANSOS.label, "green"),
+            PiExtWidgetRow("vía", "extensión pi-bansos (custom)", "green"),
             PiExtWidgetRow("endpoint", endpoint, "pri"),
             PiExtWidgetRow("modelo", pickedModel, "cyan"),
-            PiExtWidgetRow("coste", "$0.00 (keyless)", "green")
+            PiExtWidgetRow("modelos disp.", "${offeredModels.size}", "dim"),
+            PiExtWidgetRow("coste", "$0.00 (local keyless)", "green")
         )
-        val note = if (useLocal) {
-            "Conectado al daemon local bansos-router (:17070) con rotación y fallback automático."
+        val note = if (requested != null && !offeredModels.contains(requested) && local.models.isNotEmpty()) {
+            "El modelo «$requested» no está en la lista del daemon; se activó «$pickedModel»."
         } else {
-            "Daemon :17070 no activo; configurado contra OpenCode Zen directo. Si quieres rotación completa + KiloCode, ejecuta /bansos start."
+            "Conectado al daemon local bansos-router (:17070). Solo se muestran los modelos ofrecidos por la extensión."
         }
         return buildUiResult(
-            text = "Proveedor activado: Bansos Router ($pickedModel) → $endpoint",
+            text = "Extensión pi-bansos activada ($pickedModel) → $endpoint",
             pillLabel = "bansos:$pickedModel".take(20),
             pillAccent = "green",
             widget = buildMainWidget("activo", "green", rows.take(3)),
@@ -625,11 +645,12 @@ object PiBansosExtension {
                 )
             ),
             providerOverride = ExtUiProviderOverride(
-                providerKey = PiProvider.BANSOS.key,
+                providerKey = PiProvider.CUSTOM.key,
                 model = pickedModel,
-                baseUrl = endpoint
+                baseUrl = endpoint,
+                models = offeredModels
             ),
-            notify = ExtUiNotify("Bansos activado ($pickedModel)", "⚡")
+            notify = ExtUiNotify("pi-bansos activado ($pickedModel)", "⚡")
         )
     }
 
@@ -641,12 +662,11 @@ object PiBansosExtension {
         if (!diag.rootfsInstalled || launchPlan == null) {
             val rows = listOf(
                 PiExtWidgetRow("rootfs Linux", "no instalado", "amber"),
-                PiExtWidgetRow("opción 1 (sin Linux)", "usa /bansos use zen para modelos Zen directos", "cyan"),
-                PiExtWidgetRow("opción 2 (PRoot)", "instala Debian en la pestaña «entorno» y corre: npm i -g bansos-router && bansos start --bg", "pri")
+                PiExtWidgetRow("requisito", "instala una distro Linux en «entorno» y reinstala pi-bansos", "pri")
             )
             return buildUiResult(
-                text = "bansos-router necesita rootfs Linux (Node >= 22.5) para el daemon local :17070, o usa /bansos use zen.",
-                pillLabel = "bansos:zen",
+                text = "bansos-router necesita rootfs Linux (Node >= 22) para iniciar el daemon local :17070.",
+                pillLabel = "bansos:off",
                 pillAccent = "amber",
                 widget = buildMainWidget("sin rootfs", "amber", rows.take(2)),
                 card = ExtUiCardSpec(
@@ -654,10 +674,9 @@ object PiBansosExtension {
                     subtitle = "127.0.0.1:17070",
                     badge = "requiere Linux",
                     accent = "amber",
-                    body = "Para correr el daemon local en Android necesitas instalar Debian en «entorno» o ejecutar `bansos start --bg` en Termux. También puedes usar OpenCode Zen directo sin daemon.",
+                    body = "Para usar los modelos de la extensión pi-bansos necesitas instalar una distribución Linux en «entorno» para ejecutar el daemon local bansos-router.",
                     rows = rows,
                     actions = listOf(
-                        PiExtWidgetAction("usar Zen directo", "/bansos use zen", "green"),
                         PiExtWidgetAction("doctor", "/bansos doctor", "violet")
                     )
                 )
@@ -694,7 +713,7 @@ object PiBansosExtension {
                             rows = rows,
                             actions = listOf(
                                 PiExtWidgetAction("ver logs", "/bansos logs", "pri"),
-                                PiExtWidgetAction("usar Zen directo", "/bansos use zen", "green")
+                                PiExtWidgetAction("reintentar", "/bansos start", "green")
                             )
                         )
                     )
@@ -720,7 +739,7 @@ object PiBansosExtension {
                         rows = rows,
                         actions = listOf(
                             PiExtWidgetAction("instalar en Linux", "/linux npm i -g --no-audit --no-fund bansos-router", "green"),
-                            PiExtWidgetAction("usar Zen mientras", "/bansos use zen", "cyan")
+                            PiExtWidgetAction("doctor", "/bansos doctor", "violet")
                         )
                     )
                 )
@@ -745,7 +764,7 @@ object PiBansosExtension {
                         rows = rows,
                         actions = listOf(
                             PiExtWidgetAction("abrir /extensions", "/extensions", "pri"),
-                            PiExtWidgetAction("usar Zen directo", "/bansos use zen", "green")
+                            PiExtWidgetAction("doctor", "/bansos doctor", "violet")
                         )
                     )
                 )
@@ -934,6 +953,7 @@ object PiBansosExtension {
                     .put("provider", providerOverride.providerKey)
                     .put("model", providerOverride.model)
                     .put("base_url", providerOverride.baseUrl)
+                    .put("models", JSONArray(providerOverride.models))
             )
         }
         if (notify != null) {

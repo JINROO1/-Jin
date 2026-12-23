@@ -70,7 +70,8 @@ data class ExtUiNotify(
 data class ExtUiProviderOverride(
     val providerKey: String,
     val model: String,
-    val baseUrl: String
+    val baseUrl: String,
+    val models: List<String> = emptyList()
 )
 
 data class ExtUiCardSpec(
@@ -458,10 +459,17 @@ class PiExtensionStore(private val context: Context) {
 
         val provObj = uiObj.optJSONObject("set_provider")
         val provOverride = if (provObj != null && provObj.optString("provider").isNotBlank()) {
+            val modelsArr = provObj.optJSONArray("models")
+            val parsedModels = if (modelsArr != null) {
+                (0 until modelsArr.length())
+                    .mapNotNull { i -> modelsArr.optString(i).trim().takeIf { it.isNotEmpty() } }
+                    .distinct()
+            } else emptyList()
             ExtUiProviderOverride(
                 providerKey = provObj.optString("provider").trim(),
                 model = provObj.optString("model").trim(),
-                baseUrl = provObj.optString("base_url").trim()
+                baseUrl = provObj.optString("base_url").trim(),
+                models = parsedModels
             )
         } else null
 

@@ -329,6 +329,7 @@ data class PiUiState(
     val providerConfig: PiProviderConfig = PiProviderConfig(),
     val providerKeyReady: Boolean = false,
     val providerDialogOpen: Boolean = false,
+    val extProviderModels: List<String> = emptyList(),
     val activeSessionId: String = "default",
     val savedSessions: List<SavedSessionInfo> = emptyList(),
     val sessionsDialogOpen: Boolean = false,
@@ -350,7 +351,11 @@ data class PiUiState(
     val alwaysAllowedCommands: Set<String> = emptySet(),
     val unreadMessages: Boolean = false
 ) {
-    val activeModel: String get() = providerConfig.model.ifBlank { PI_MODELS[modelIndex % PI_MODELS.size] }
+    val activeModel: String
+        get() {
+            val pool = extProviderModels.ifEmpty { PI_MODELS }
+            return providerConfig.model.ifBlank { pool[modelIndex % pool.size] }
+        }
     val contextPercent: Int
         get() = PiPricing.contextPercent(
             providerConfig.provider,

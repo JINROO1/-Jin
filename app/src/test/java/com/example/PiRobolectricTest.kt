@@ -491,4 +491,35 @@ class PiRobolectricTest {
         Shadows.shadowOf(Looper.getMainLooper()).idle()
         assertFalse(vm.state.value.rootfsBusy)
     }
+
+    @Test
+    fun extensionStore_parsesProviderOverrideModels_and_bansosDoesNotFallbackToZen() {
+        val store = PiExtensionStore(appContext())
+        val runtimeJson = """
+            {
+              "text": "ok",
+              "ui": {
+                "set_provider": {
+                  "provider": "custom",
+                  "model": "ext-model-a",
+                  "base_url": "http://127.0.0.1:17070/v1/chat/completions",
+                  "models": ["ext-model-a", "ext-model-b"]
+                }
+              }
+            }
+        """.trimIndent()
+        val ops = store.parseUiOpsFromOutput(PiBansosExtension.EXTENSION_ID, "pi-bansos", runtimeJson)
+        assertNotNull(ops)
+        assertNotNull(ops!!.providerOverride)
+        assertEquals("custom", ops.providerOverride!!.providerKey)
+        assertEquals("ext-model-a", ops.providerOverride!!.model)
+        assertEquals(listOf("ext-model-a", "ext-model-b"), ops.providerOverride!!.models)
+
+        // When a previous saved provider key was "bansos", loading falls back safely to ANTHROPIC
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        app.getSharedPreferences("pi_provider_secrets", Context.MODE_PRIVATE)
+            .edit().putString("active_provider", "bansos").commit()
+        val loaded = PiKeyStore(app).loadProviderConfig()
+        assertEquals(PiProvider.ANTHROPIC, loaded.provider)
+    }
 }

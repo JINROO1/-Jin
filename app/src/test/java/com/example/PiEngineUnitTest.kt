@@ -268,9 +268,9 @@ class PiEngineUnitTest {
     }
 
     @Test
-    fun bansosProvider_isKeylessAndFree_and_extensionDeclaresCommandsToolsAndUi() {
-        assertFalse(PiProvider.BANSOS.requiresKey)
-        assertEquals(0.0, PiPricing.calculateCostUsd(PiProvider.BANSOS, "auto", 200_000, 50_000), 0.00001)
+    fun bansosProvider_removedFromBuiltIns_and_extensionDeclaresCommandsToolsAndUi() {
+        assertTrue(PiProvider.entries.none { it.key == "bansos" })
+        assertEquals(PiProvider.ANTHROPIC, PiProvider.fromKey("bansos"))
 
         val item = com.example.engine.PiBansosExtension.buildExtensionItem()
         assertEquals("ext_pi_bansos", item.id)

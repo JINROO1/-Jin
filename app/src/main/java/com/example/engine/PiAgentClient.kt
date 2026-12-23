@@ -71,7 +71,6 @@ class PiAgentClient(
                 .addHeader("content-type", "application/json")
                 .apply {
                     if (apiKey.isNotBlank()) addHeader("Authorization", "Bearer $apiKey")
-                    else if (config.provider == PiProvider.BANSOS) addHeader("Authorization", "Bearer bansos")
                 }
                 .post(body.toString().toRequestBody(jsonMedia))
                 .build()
@@ -833,10 +832,10 @@ class PiAgentClient(
                 .put("tool_choice", "auto")
                 .put("stream", true)
             val effort = config.thinkingLevel.lowercase()
-            if (effort in setOf("low", "medium", "high") && config.provider != PiProvider.OLLAMA && config.provider != PiProvider.BANSOS) {
+            if (effort in setOf("low", "medium", "high") && config.provider != PiProvider.OLLAMA) {
                 body.put("reasoning_effort", effort)
             }
-            if (config.provider != PiProvider.OLLAMA && config.provider != PiProvider.CUSTOM && config.provider != PiProvider.BANSOS) {
+            if (config.provider != PiProvider.OLLAMA && config.provider != PiProvider.CUSTOM) {
                 body.put("stream_options", JSONObject().put("include_usage", true))
             }
 
@@ -846,7 +845,6 @@ class PiAgentClient(
                     .addHeader("accept", "text/event-stream")
                     .addHeader("content-type", "application/json")
                 if (apiKey.isNotBlank()) rb.addHeader("Authorization", "Bearer $apiKey")
-                else if (config.provider == PiProvider.BANSOS) rb.addHeader("Authorization", "Bearer bansos")
                 return rb.post(b.toString().toRequestBody(jsonMedia)).build()
             }
 

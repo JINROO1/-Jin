@@ -289,7 +289,14 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         keyStore.saveProviderConfig(config)
         if (!newApiKey.isNullOrBlank()) keyStore.saveApiKey(config.provider.key, newApiKey)
         val keyReady = !config.provider.requiresKey || keyStore.hasKey(config.provider.key)
-        _state.update { it.copy(providerConfig = config, providerKeyReady = keyReady, providerDialogOpen = false) }
+        _state.update {
+            it.copy(
+                providerConfig = config,
+                providerKeyReady = keyReady,
+                providerDialogOpen = false,
+                extProviderModels = if (config.baseUrl.startsWith(PiBansosExtension.LOCAL_DAEMON_BASE)) it.extProviderModels else emptyList()
+            )
+        }
         PiSoundSynth.ok()
         showToast("proveedor activo: ${config.provider.label} · ${config.model}", "✔")
     }
@@ -804,22 +811,56 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         val next = extensionStore.toggleExtension(id, enabled)
+        var nextProvider = _state.value.providerConfig
+        var nextExtModels = _state.value.extProviderModels
         if (!enabled) {
-            if (id == PiBansosExtension.EXTENSION_ID) PiBansosExtension.stopManagedDaemon()
+            if (id == PiBansosExtension.EXTENSION_ID) {
+                PiBansosExtension.stopManagedDaemon()
+                if (nextProvider.baseUrl.startsWith(PiBansosExtension.LOCAL_DAEMON_BASE)) {
+                    nextProvider = PiProviderConfig()
+                    keyStore.saveProviderConfig(nextProvider)
+                }
+                nextExtModels = emptyList()
+            }
             runtimeExtPills.remove(id)
             runtimeExtWidgets.remove(id)
         }
-        _state.update { it.copy(extensions = next) }
+        val keyReady = !nextProvider.provider.requiresKey || keyStore.hasKey(nextProvider.provider.key)
+        _state.update {
+            it.copy(
+                extensions = next,
+                providerConfig = nextProvider,
+                providerKeyReady = keyReady,
+                extProviderModels = nextExtModels
+            )
+        }
         syncExtensionUi(next)
         PiSoundSynth.tick()
     }
 
     fun deleteExtension(id: String) {
-        if (id == PiBansosExtension.EXTENSION_ID) PiBansosExtension.stopManagedDaemon()
+        var nextProvider = _state.value.providerConfig
+        var nextExtModels = _state.value.extProviderModels
+        if (id == PiBansosExtension.EXTENSION_ID) {
+            PiBansosExtension.stopManagedDaemon()
+            if (nextProvider.baseUrl.startsWith(PiBansosExtension.LOCAL_DAEMON_BASE)) {
+                nextProvider = PiProviderConfig()
+                keyStore.saveProviderConfig(nextProvider)
+            }
+            nextExtModels = emptyList()
+        }
         val next = extensionStore.deleteExtension(id)
         runtimeExtPills.remove(id)
         runtimeExtWidgets.remove(id)
-        _state.update { it.copy(extensions = next) }
+        val keyReady = !nextProvider.provider.requiresKey || keyStore.hasKey(nextProvider.provider.key)
+        _state.update {
+            it.copy(
+                extensions = next,
+                providerConfig = nextProvider,
+                providerKeyReady = keyReady,
+                extProviderModels = nextExtModels
+            )
+        }
         syncExtensionUi(next)
         showToast("extensión eliminada", "⌫")
     }
@@ -860,14 +901,24 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         ops.providerOverride?.let { ov ->
             val prov = PiProvider.fromKey(ov.providerKey)
             val prev = _state.value.providerConfig
+            val extModels = ov.models.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            val chosenModel = ov.model.ifBlank { extModels.firstOrNull() ?: prov.defaultModel }
             val updated = prev.copy(
                 provider = prov,
-                model = ov.model.ifBlank { prov.defaultModel },
+                model = chosenModel,
                 baseUrl = ov.baseUrl.ifBlank { prov.defaultBaseUrl }
             )
             keyStore.saveProviderConfig(updated)
             val keyReady = !prov.requiresKey || keyStore.hasKey(prov.key)
-            _state.update { it.copy(providerConfig = updated, providerKeyReady = keyReady) }
+            val nextIdx = if (extModels.isNotEmpty()) extModels.indexOf(chosenModel).coerceAtLeast(0) else _state.value.modelIndex
+            _state.update {
+                it.copy(
+                    providerConfig = updated,
+                    providerKeyReady = keyReady,
+                    extProviderModels = extModels,
+                    modelIndex = nextIdx
+                )
+            }
         }
         ops.card?.let { c ->
             appendEntry(
@@ -980,8 +1031,9 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun cycleModel() {
-        val nextIdx = (_state.value.modelIndex + 1) % PI_MODELS.size
-        val nextModel = PI_MODELS[nextIdx]
+        val pool = _state.value.extProviderModels.ifEmpty { PI_MODELS }
+        val nextIdx = (_state.value.modelIndex + 1) % pool.size
+        val nextModel = pool[nextIdx]
         val updatedCfg = _state.value.providerConfig.copy(model = nextModel)
         keyStore.saveProviderConfig(updatedCfg)
         _state.update { it.copy(modelIndex = nextIdx, providerConfig = updatedCfg) }
@@ -1320,7 +1372,20 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                 val nextExts = extensionStore.deleteExtension(PiBansosExtension.EXTENSION_ID)
                 runtimeExtPills.remove(PiBansosExtension.EXTENSION_ID)
                 runtimeExtWidgets.remove(PiBansosExtension.EXTENSION_ID)
-                _state.update { it.copy(extensions = nextExts) }
+                var nextProvider = _state.value.providerConfig
+                if (nextProvider.baseUrl.startsWith(PiBansosExtension.LOCAL_DAEMON_BASE)) {
+                    nextProvider = PiProviderConfig()
+                    keyStore.saveProviderConfig(nextProvider)
+                }
+                val keyReady = !nextProvider.provider.requiresKey || keyStore.hasKey(nextProvider.provider.key)
+                _state.update {
+                    it.copy(
+                        extensions = nextExts,
+                        providerConfig = nextProvider,
+                        providerKeyReady = keyReady,
+                        extProviderModels = emptyList()
+                    )
+                }
                 syncExtensionUi(nextExts)
             }
             _state.update { it.copy(rootfsStatus = if (ok) "rootfs ${distro.key} eliminado" else "no se pudo eliminar") }
@@ -1765,17 +1830,24 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             "/model" -> {
+                val pool = _state.value.extProviderModels.ifEmpty { PI_MODELS }
+                val sourceLabel = if (_state.value.extProviderModels.isNotEmpty()) "extensión" else "presets"
                 if (arg.isBlank()) {
-                    val list = PI_MODELS.joinToString(" · ")
-                    appendEntry(TermEntry.SysMsg(uid(), "modelo actual: ${_state.value.activeModel} | presets: $list — uso: /model <id>"))
+                    val list = pool.joinToString(" · ")
+                    appendEntry(TermEntry.SysMsg(uid(), "modelo actual: ${_state.value.activeModel} | $sourceLabel: $list — uso: /model <id>"))
                 } else {
-                    val updated = _state.value.providerConfig.copy(model = arg.trim())
-                    keyStore.saveProviderConfig(updated)
-                    val idx = PI_MODELS.indexOf(arg.trim()).takeIf { it >= 0 } ?: _state.value.modelIndex
-                    _state.update { it.copy(providerConfig = updated, modelIndex = idx) }
-                    PiSoundSynth.ok()
-                    appendEntry(TermEntry.SysMsg(uid(), "modelo activo: ${arg.trim()}"))
-                    showToast("modelo: ${arg.trim()}", "◉")
+                    val target = arg.trim()
+                    if (_state.value.extProviderModels.isNotEmpty() && target !in _state.value.extProviderModels) {
+                        appendEntry(TermEntry.SysMsg(uid(), "modelo '$target' no está en los ofrecidos por la extensión: ${pool.joinToString(" · ")}", isError = true))
+                    } else {
+                        val updated = _state.value.providerConfig.copy(model = target)
+                        keyStore.saveProviderConfig(updated)
+                        val idx = pool.indexOf(target).takeIf { it >= 0 } ?: _state.value.modelIndex
+                        _state.update { it.copy(providerConfig = updated, modelIndex = idx) }
+                        PiSoundSynth.ok()
+                        appendEntry(TermEntry.SysMsg(uid(), "modelo activo: $target"))
+                        showToast("modelo: $target", "◉")
+                    }
                 }
             }
             "/thinking" -> {
@@ -2168,7 +2240,8 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                     is AgentLoopEvent.Usage -> {
-                        val addCost = PiPricing.calculateCostUsd(cfg.provider, cfg.model, ev.inputTokens, ev.outputTokens)
+                        val addCost = if (cfg.baseUrl.startsWith(PiBansosExtension.LOCAL_DAEMON_BASE)) 0.0
+                            else PiPricing.calculateCostUsd(cfg.provider, cfg.model, ev.inputTokens, ev.outputTokens)
                         _state.update { it.copy(tokIn = it.tokIn + ev.inputTokens, tokOut = it.tokOut + ev.outputTokens, costUsd = it.costUsd + addCost) }
                     }
                     is AgentLoopEvent.Error -> {
