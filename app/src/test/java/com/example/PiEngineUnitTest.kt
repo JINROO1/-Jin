@@ -393,4 +393,50 @@ class PiEngineUnitTest {
         assertEquals("mi-app-kotlin", com.example.engine.WorkspaceProjectStore.sanitizeSlug("Mi App Kotlin!!"))
         assertEquals("proyecto", com.example.engine.WorkspaceProjectStore.sanitizeSlug("   ///   "))
     }
+
+    @Test
+    fun bansosRelay_urlValidationAndShellQuoting() {
+        assertEquals(
+            "https://my-relay.workers.dev",
+            com.example.engine.PiBansosRelay.validateRelayUrl("  https://my-relay.workers.dev/  ").getOrNull()
+        )
+        assertEquals(
+            "http://10.0.0.2:8787",
+            com.example.engine.PiBansosRelay.validateRelayUrl("http://10.0.0.2:8787").getOrNull()
+        )
+        assertTrue(com.example.engine.PiBansosRelay.validateRelayUrl("").isFailure)
+        assertTrue(com.example.engine.PiBansosRelay.validateRelayUrl("ftp://relay.example.com").isFailure)
+        assertTrue(com.example.engine.PiBansosRelay.validateRelayUrl("https://evil.com;rm -rf /").isFailure)
+        assertTrue(com.example.engine.PiBansosRelay.validateRelayUrl("https://evil.com\$(id)").isFailure)
+        assertTrue(com.example.engine.PiBansosRelay.validateRelayUrl("https://evil.com/a b").isFailure)
+
+        val useCmd = com.example.engine.PiBansosRelay.buildRelayCommandLine("use", "https://my-relay.workers.dev/").getOrThrow()
+        assertTrue(useCmd.contains("bansos relay use 'https://my-relay.workers.dev'"))
+        val offCmd = com.example.engine.PiBansosRelay.buildRelayCommandLine("off").getOrThrow()
+        assertTrue(offCmd.endsWith("bansos relay off"))
+    }
+
+    @Test
+    fun bansosRelay_parsesStatusAndList_andExtensionDeclaresRelay() {
+        val (onEnabled, onUrl) = com.example.engine.PiBansosRelay.parseRelayStatus("Relay: ON\nActive: https://r1.workers.dev/\n")
+        assertTrue(onEnabled)
+        assertEquals("https://r1.workers.dev", onUrl)
+
+        val (offEnabled, _) = com.example.engine.PiBansosRelay.parseRelayStatus("Relay: OFF (direct)")
+        assertTrue(!offEnabled)
+
+        val (saved, active) = com.example.engine.PiBansosRelay.parseRelayList(
+            """
+            https://r1.workers.dev
+            ☆ https://r2.vercel.app
+            https://r1.workers.dev
+            """.trimIndent()
+        )
+        assertEquals(listOf("https://r1.workers.dev", "https://r2.vercel.app"), saved)
+        assertEquals("https://r2.vercel.app", active)
+
+        val item = com.example.engine.PiBansosExtension.buildExtensionItem()
+        assertTrue(item.commands.any { it.cmd == "/bansos-relay" })
+        assertTrue(item.ui.widgets.first().actions.any { it.cmd == "/bansos-relay" && it.label == "relay" })
+    }
 }

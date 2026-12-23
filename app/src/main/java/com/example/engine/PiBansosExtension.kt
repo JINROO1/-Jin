@@ -47,7 +47,7 @@ object PiBansosExtension {
         commands = listOf(
             PiExtensionCommand(
                 cmd = "/bansos",
-                description = "[pi-bansos] router gratuito (status | models | ping | use | start | stop | logs | refresh | doctor)",
+                description = "[pi-bansos] router gratuito (status | models | ping | use | start | stop | logs | refresh | relay | doctor)",
                 actionType = "builtin",
                 payload = "bansos:cmd"
             ),
@@ -62,6 +62,12 @@ object PiBansosExtension {
                 description = "[pi-bansos] activa Bansos Router o Zen como proveedor del agente",
                 actionType = "builtin",
                 payload = "bansos:use"
+            ),
+            PiExtensionCommand(
+                cmd = "/bansos-relay",
+                description = "[pi-bansos] abre el panel para gestionar el relay de salida",
+                actionType = "builtin",
+                payload = "bansos:relay"
             )
         ),
         tools = listOf(
@@ -115,6 +121,7 @@ object PiBansosExtension {
                         PiExtWidgetAction("modelos", "/bansos models", "pri"),
                         PiExtWidgetAction("ping", "/bansos ping", "amber"),
                         PiExtWidgetAction("activar", "/bansos use", "green"),
+                        PiExtWidgetAction("relay", "/bansos-relay", "cyan"),
                         PiExtWidgetAction("doctor", "/bansos doctor", "violet")
                     )
                 )
@@ -475,6 +482,7 @@ object PiBansosExtension {
             "start" -> buildStartResponse(diag, launchPlan)
             "stop" -> buildStopResponse(diag, launchPlan)
             "logs" -> buildLogsResponse()
+            "relay" -> PiBansosRelay.executeCommand(arg, diag, launchPlan)
             "setup" -> buildSetupResponse(diag, launchPlan)
             "doctor" -> buildDoctorResponse(diag, launchPlan)
             "help" -> buildHelpResponse()
@@ -652,7 +660,7 @@ object PiBansosExtension {
             PiExtWidgetRow("endpoint local", "$LOCAL_DAEMON_BASE/v1/chat/completions", "pri")
         )
         val note = if (unknownSub != null) "Subcomando desconocido '$unknownSub'. " else ""
-        val body = "${note}Comandos: /bansos status · models · ping · use · start · logs · refresh · doctor"
+        val body = "${note}Comandos: /bansos status · models · ping · use · start · logs · refresh · relay · doctor"
         return buildUiResult(
             text = "pi-bansos · $badge | daemon=${local.detail}",
             pillLabel = if (local.alive) "bansos:ON" else "bansos:off",
@@ -669,6 +677,7 @@ object PiBansosExtension {
                     PiExtWidgetAction("ver modelos", "/bansos models", "pri"),
                     PiExtWidgetAction("abrir selector", "/model", "cyan"),
                     PiExtWidgetAction("activar", "/bansos use", "green"),
+                    PiExtWidgetAction("relay", "/bansos-relay", "violet"),
                     PiExtWidgetAction(if (local.alive) "refrescar" else "iniciar daemon", if (local.alive) "/bansos refresh" else "/bansos start", "amber")
                 )
             )
@@ -1058,10 +1067,12 @@ object PiBansosExtension {
             PiExtWidgetRow("/bansos stop", "Detiene el daemon bansosd gestionado", "amber"),
             PiExtWidgetRow("/bansos logs", "Muestra los logs recientes de bansosd", "dim"),
             PiExtWidgetRow("/bansos refresh", "Refresca catálogo de modelos", "cyan"),
+            PiExtWidgetRow("/bansos relay", "Gestiona relay (status|on|off|list|url|use|remove)", "violet"),
+            PiExtWidgetRow("/bansos-relay", "Abre el panel gráfico de relay", "pri"),
             PiExtWidgetRow("/bansos doctor", "Diagnóstico completo de entorno y red", "pri")
         )
         return buildUiResult(
-            text = "Comandos pi-bansos: status, models, ping, use [modelo], start, stop, logs, refresh, doctor",
+            text = "Comandos pi-bansos: status, models, ping, use [modelo], start, stop, logs, refresh, relay, doctor",
             pillLabel = "bansos",
             pillAccent = "cyan",
             widget = buildMainWidget("ayuda", "cyan", rows.take(3)),
@@ -1074,11 +1085,30 @@ object PiBansosExtension {
                 actions = listOf(
                     PiExtWidgetAction("estado", "/bansos status", "cyan"),
                     PiExtWidgetAction("modelos", "/bansos models", "pri"),
+                    PiExtWidgetAction("relay", "/bansos-relay", "violet"),
                     PiExtWidgetAction("activar", "/bansos use", "green")
                 )
             )
         )
     }
+
+    internal fun buildRelayCardResult(
+        text: String,
+        pillLabel: String,
+        pillAccent: String,
+        widgetBadge: String,
+        widgetAccent: String,
+        widgetRows: List<PiExtWidgetRow>,
+        card: ExtUiCardSpec,
+        notify: ExtUiNotify? = null
+    ): JSONObject = buildUiResult(
+        text = text,
+        pillLabel = pillLabel,
+        pillAccent = pillAccent,
+        widget = buildMainWidget(widgetBadge, widgetAccent, widgetRows),
+        card = card,
+        notify = notify
+    )
 
     private fun buildMainWidget(badge: String, accent: String, rows: List<PiExtWidgetRow>): PiExtWidget =
         PiExtWidget(
@@ -1094,6 +1124,7 @@ object PiBansosExtension {
                 PiExtWidgetAction("modelos", "/bansos models", "pri"),
                 PiExtWidgetAction("ping", "/bansos ping", "amber"),
                 PiExtWidgetAction("activar", "/bansos use", "green"),
+                PiExtWidgetAction("relay", "/bansos-relay", "cyan"),
                 PiExtWidgetAction("doctor", "/bansos doctor", "violet")
             )
         )

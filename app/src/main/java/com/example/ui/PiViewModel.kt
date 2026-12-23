@@ -25,6 +25,7 @@ import com.example.engine.PiAttachment
 import com.example.engine.PiAttachmentUtils
 import com.example.engine.PiBackgroundService
 import com.example.engine.PiBansosExtension
+import com.example.engine.PiBansosRelay
 import com.example.engine.PiCheckpointStore
 import com.example.engine.PiExportUtils
 import com.example.engine.PiExtStatusPill
@@ -136,7 +137,13 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         val savedKeyReady = !savedProvider.provider.requiresKey || keyStore.hasKey(savedProvider.provider.key)
         val savedServers = mcpClient.loadServers()
         val savedSkills = skillsStore.loadSkills()
-        val savedExtensions = extensionStore.loadExtensions()
+        val rawExtensions = extensionStore.loadExtensions()
+        val savedExtensions = rawExtensions.firstOrNull { it.id == PiBansosExtension.EXTENSION_ID }?.let { existing ->
+            val hasRelayCmd = existing.commands.any { it.cmd == "/bansos-relay" }
+            val hasRelayAction = existing.ui.widgets.any { w -> w.actions.any { it.cmd == "/bansos-relay" } }
+            if (hasRelayCmd && hasRelayAction) rawExtensions
+            else extensionStore.addOrReplaceExtension(PiBansosExtension.buildExtensionItem().copy(enabled = existing.enabled))
+        } ?: rawExtensions
         PiSoundSynth.enabled = savedFx.sound
 
         val projects = projectStore.listProjects()
@@ -1277,6 +1284,64 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setBansosRelayDialogOpen(open: Boolean) {
+        _state.update { it.copy(bansosRelayDialogOpen = open) }
+        if (open) refreshBansosRelay()
+    }
+
+    fun refreshBansosRelay() {
+        val diag = _state.value.envDiagnostics ?: inspectCurrentEnv(_state.value.distro)
+        val plan = _state.value.launchPlan
+        viewModelScope.launch {
+            _state.update { it.copy(bansosRelayBusy = true) }
+            val next = PiBansosRelay.queryState(diag, plan)
+            _state.update { it.copy(bansosRelayBusy = false, bansosRelayState = next) }
+        }
+    }
+
+    fun toggleBansosRelay(enabled: Boolean) {
+        runBansosRelayMutation(
+            action = if (enabled) "on" else "off",
+            url = null,
+            okMessage = if (enabled) "relay activado" else "relay desactivado (salida directa)"
+        )
+    }
+
+    fun addBansosRelayUrl(url: String) {
+        runBansosRelayMutation("url", url, "URL de relay guardada")
+    }
+
+    fun useBansosRelayUrl(url: String) {
+        runBansosRelayMutation("use", url, "relay activado")
+    }
+
+    fun removeBansosRelayUrl(url: String) {
+        runBansosRelayMutation("remove", url, "relay eliminado")
+    }
+
+    private fun runBansosRelayMutation(action: String, url: String?, okMessage: String) {
+        val diag = _state.value.envDiagnostics ?: inspectCurrentEnv(_state.value.distro)
+        val plan = _state.value.launchPlan
+        viewModelScope.launch {
+            _state.update { it.copy(bansosRelayBusy = true) }
+            val res = PiBansosRelay.runAction(action, url, diag, plan)
+            res.fold(
+                onSuccess = { next ->
+                    _state.update { it.copy(bansosRelayBusy = false, bansosRelayState = next) }
+                    PiSoundSynth.ok()
+                    showToast(okMessage, "⇄")
+                },
+                onFailure = { err ->
+                    val refreshed = PiBansosRelay.queryState(diag, plan)
+                        .copy(error = err.message ?: "No se pudo ejecutar bansos relay $action")
+                    _state.update { it.copy(bansosRelayBusy = false, bansosRelayState = refreshed) }
+                    PiSoundSynth.err()
+                    showToast(err.message?.take(80) ?: "error en relay", "⚠", isWarning = true)
+                }
+            )
+        }
+    }
+
     fun cycleModel() {
         val pool = _state.value.extProviderModels.ifEmpty { PI_MODELS }
         val nextIdx = (_state.value.modelIndex + 1) % pool.size
@@ -1987,6 +2052,17 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         val cmd = parts[0].lowercase()
         val arg = parts.drop(1).joinToString(" ")
 
+        // Atajo directo al panel gráfico de relay de pi-bansos
+        val argTokens = arg.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+        val wantsRelayUi = cmd == "/bansos-relay" ||
+            (cmd == "/bansos" &&
+                argTokens.firstOrNull()?.equals("relay", ignoreCase = true) == true &&
+                argTokens.getOrNull(1)?.lowercase() in setOf("ui", "panel", "dialog"))
+        if (wantsRelayUi) {
+            setBansosRelayDialogOpen(true)
+            return
+        }
+
         // Comandos personalizados de extensiones Pi activas primero
         val matchedExtCmd = _state.value.extensions
             .filter { it.enabled }
@@ -2645,6 +2721,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                 "Instalar / abrir pi-bansos",
                 if (_state.value.envDiagnostics?.rootfsInstalled == true) "/bansos" else "requiere Linux"
             ) { installPiBansosExtension() },
+            PaletteAction("bansos_relay", "⇄", "Relay de pi-bansos", "/bansos-relay") { setBansosRelayDialogOpen(true) },
             PaletteAction("reload_ext", "↻", "Recargar extensiones & skills", "/reload") { reloadExtensionsAndContext() },
             PaletteAction("cmd_tree", "⑂", "Árbol de sesión & fork", "/tree") { submit("/tree") },
             PaletteAction("cmd_thinking", "◉", "Ciclar razonamiento (/thinking)", _state.value.providerConfig.thinkingLevel) {

@@ -484,15 +484,19 @@ fun PiActionChip(
     bg: Color,
     border: Color,
     tag: String,
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
+    val effFg = if (enabled) fg else fg.copy(alpha = fg.alpha * 0.45f)
+    val effBg = if (enabled) bg else bg.copy(alpha = bg.alpha * 0.45f)
+    val effBorder = if (enabled) border else border.copy(alpha = border.alpha * 0.45f)
     Box(
         modifier = Modifier
             .minimumInteractiveComponentSize()
             .clip(RoundedCornerShape(8.dp))
-            .background(bg)
-            .border(1.dp, border, RoundedCornerShape(8.dp))
-            .clickable(onClick = onClick)
+            .background(effBg)
+            .border(1.dp, effBorder, RoundedCornerShape(8.dp))
+            .clickable(enabled = enabled, onClick = onClick)
             .testTag(tag)
             .padding(horizontal = 12.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center
@@ -502,7 +506,7 @@ fun PiActionChip(
             fontFamily = JetBrainsMonoFamily,
             fontSize = 11.5.sp,
             fontWeight = FontWeight.Bold,
-            color = fg
+            color = effFg
         )
     }
 }

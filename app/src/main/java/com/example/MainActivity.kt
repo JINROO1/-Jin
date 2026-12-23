@@ -75,6 +75,7 @@ import com.example.engine.PiBansosExtension
 import com.example.engine.PiTab
 import com.example.ui.PiViewModel
 import com.example.ui.components.AmbientAuroraAndParticles
+import com.example.ui.components.BansosRelayDialog
 import com.example.ui.components.CommandPaletteOverlay
 import com.example.ui.components.DesignConsolePanel
 import com.example.ui.components.McpAndSkillsDialog
@@ -526,6 +527,20 @@ private fun PiTerminalAppShell(
                     vm.submit("/bansos logs")
                 },
                 onDismiss = { vm.setModelPickerOpen(false) }
+            )
+        }
+
+        // Panel gráfico de gestión de relay para pi-bansos
+        if (state.bansosRelayDialogOpen) {
+            BansosRelayDialog(
+                relayState = state.bansosRelayState,
+                busy = state.bansosRelayBusy,
+                onRefresh = vm::refreshBansosRelay,
+                onToggleEnabled = vm::toggleBansosRelay,
+                onAddUrl = vm::addBansosRelayUrl,
+                onUseUrl = vm::useBansosRelayUrl,
+                onRemoveUrl = vm::removeBansosRelayUrl,
+                onDismiss = { vm.setBansosRelayDialogOpen(false) }
             )
         }
 
