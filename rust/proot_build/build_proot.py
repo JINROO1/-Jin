@@ -460,6 +460,19 @@ def main() -> None:
     if not toolchain_bin.is_dir():
         raise RuntimeError(f"No existe toolchain LLVM en {toolchain_bin}")
 
+    if not (toolchain_bin / f"aarch64-linux-android{api_level}-clang").is_file():
+        available = []
+        for entry in toolchain_bin.glob("aarch64-linux-android*-clang"):
+            m = re.fullmatch(r"aarch64-linux-android(\d+)-clang", entry.name)
+            if m:
+                available.append(int(m.group(1)))
+        candidates = sorted(a for a in available if a <= api_level)
+        if not candidates:
+            raise RuntimeError(f"No se encontró clang Android compatible en {toolchain_bin} para API <= {api_level}")
+        resolved = candidates[-1]
+        print(f"==> AVISO: NDK no incluye API {api_level}; usando API {resolved} disponible.")
+        api_level = resolved
+
     print(f"==> NDK: {ndk} (API {api_level})")
 
     with tempfile.TemporaryDirectory(prefix="pi_proot_build_") as tmp:

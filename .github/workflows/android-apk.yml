@@ -11,7 +11,8 @@ permissions:
   contents: read
 
 env:
-  ANDROID_API_LEVEL: "37"
+  # NDK r27c ships clang wrappers up to API 35; Gradle installs compileSdk 37 separately.
+  ANDROID_API_LEVEL: "35"
   ANDROID_NDK_VERSION: "27.2.12479018"
 
 jobs:

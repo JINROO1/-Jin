@@ -42,6 +42,24 @@ if [[ ! -d "${TOOLCHAIN_BIN}" ]]; then
   exit 1
 fi
 
+if [[ ! -x "${TOOLCHAIN_BIN}/aarch64-linux-android${API_LEVEL}-clang" ]]; then
+  RESOLVED_API="$(ls -1 "${TOOLCHAIN_BIN}"/aarch64-linux-android*-clang 2>/dev/null \
+    | sed -E 's|.*aarch64-linux-android([0-9]+)-clang$|\1|' \
+    | sort -n \
+    | awk -v max="${API_LEVEL}" '$1 <= max { best = $1 } END { if (best != "") print best }')"
+  if [[ -z "${RESOLVED_API}" ]]; then
+    echo "ERROR: No se encontró aarch64-linux-android*-clang compatible en ${TOOLCHAIN_BIN}" >&2
+    exit 1
+  fi
+  echo "==> AVISO: NDK no incluye API ${API_LEVEL}; usando API ${RESOLVED_API} disponible."
+  API_LEVEL="${RESOLVED_API}"
+fi
+
+if [[ ! -x "${TOOLCHAIN_BIN}/x86_64-linux-android${API_LEVEL}-clang" ]]; then
+  echo "ERROR: No existe ${TOOLCHAIN_BIN}/x86_64-linux-android${API_LEVEL}-clang" >&2
+  exit 1
+fi
+
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${TOOLCHAIN_BIN}/aarch64-linux-android${API_LEVEL}-clang"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="${TOOLCHAIN_BIN}/llvm-ar"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384 -C target-feature=+neon"
