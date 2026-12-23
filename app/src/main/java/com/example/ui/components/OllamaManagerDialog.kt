@@ -60,6 +60,7 @@ import com.example.ui.theme.PiTheme
 fun OllamaManagerDialog(
     state: PiUiState,
     onInstallOllama: () -> Unit,
+    onCancelInstallOllama: () -> Unit = {},
     onStartServer: () -> Unit,
     onStopServer: () -> Unit,
     onRefresh: () -> Unit,
@@ -71,6 +72,7 @@ fun OllamaManagerDialog(
     onUseModel: (String) -> Unit,
     onSelectEngineMode: (String) -> Unit = {},
     onInstallLocalCpu: () -> Unit = {},
+    onCancelInstallLocalCpu: () -> Unit = {},
     onStopLocalCpuServer: () -> Unit = {},
     onSearchLocalCpuCatalog: (query: String, category: String) -> Unit = { _, _ -> },
     onDownloadGguf: (url: String, filename: String, autoUse: Boolean) -> Unit = { _, _, _ -> },
@@ -202,6 +204,7 @@ fun OllamaManagerDialog(
                     state = state,
                     rootfsInstalled = rootfsInstalled,
                     onInstallLocalCpu = onInstallLocalCpu,
+                    onCancelInstallLocalCpu = onCancelInstallLocalCpu,
                     onStopServer = onStopLocalCpuServer,
                     onRefresh = onRefresh,
                     onSearchCatalog = onSearchLocalCpuCatalog,
@@ -265,11 +268,43 @@ fun OllamaManagerDialog(
                 }
 
                 if (state.ollamaInstallBusy) {
-                    LinearProgressIndicator(
+                    val installPct = state.ollamaInstallPercent
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        color = palette.pri,
-                        trackColor = palette.bg0
-                    )
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (installPct != null) {
+                            LinearProgressIndicator(
+                                progress = { (installPct / 100f).coerceIn(0f, 1f) },
+                                modifier = Modifier.weight(1f),
+                                color = palette.pri,
+                                trackColor = palette.bg0
+                            )
+                            Text(
+                                text = "$installPct%",
+                                fontFamily = JetBrainsMonoFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.5.sp,
+                                color = palette.accents.amber
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                modifier = Modifier.weight(1f),
+                                color = palette.pri,
+                                trackColor = palette.bg0
+                            )
+                        }
+                        SmallActionBtn(
+                            label = "⏸ pausar",
+                            fg = palette.accents.amber,
+                            bg = palette.bg1,
+                            border = palette.accents.amber.copy(alpha = 0.55f),
+                            enabled = true,
+                            tag = "ollama_pause_install_btn",
+                            onClick = onCancelInstallOllama
+                        )
+                    }
                 }
 
                 // Endpoint local o remoto
@@ -333,7 +368,7 @@ fun OllamaManagerDialog(
                 ) {
                     SmallActionBtn(
                         label = when {
-                            state.ollamaInstallBusy -> "⏳ descargando sin CUDA…"
+                            state.ollamaInstallBusy -> state.ollamaInstallPercent?.let { "⏳ descargando ($it%)…" } ?: "⏳ conectando…"
                             state.ollamaInstalled -> "↻ actualizar ollama"
                             rootfsInstalled -> "⬇ instalar ollama (sin CUDA)"
                             else -> "⬇ instalar linux + ollama"

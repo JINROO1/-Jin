@@ -367,7 +367,9 @@ private fun PiTerminalAppShell(
                                 onSelfCheckProot = vm::runProotSelfCheck,
                                 onOpenOllamaManager = { vm.setOllamaDialogOpen(true) },
                                 onInstallOllama = vm::installOllama,
+                                onCancelOllamaInstall = vm::cancelOllamaInstall,
                                 onInstallLocalCpu = vm::installLocalCpuEngine,
+                                onCancelLocalCpuInstall = vm::cancelLocalCpuInstall,
                                 onCopy = vm::copyToClipboard
                             )
                             PiTab.TOKENS -> TokensScreen(onCopyHex = vm::copyToClipboard)
@@ -571,6 +573,7 @@ private fun PiTerminalAppShell(
             OllamaManagerDialog(
                 state = state,
                 onInstallOllama = vm::installOllama,
+                onCancelInstallOllama = vm::cancelOllamaInstall,
                 onStartServer = vm::startOllamaServer,
                 onStopServer = vm::stopOllamaServer,
                 onRefresh = { vm.refreshOllamaStatus(silent = false) },
@@ -582,6 +585,7 @@ private fun PiTerminalAppShell(
                 onUseModel = { tag -> vm.useOllamaModel(tag, closeDialogs = true) },
                 onSelectEngineMode = vm::setLocalEngineMode,
                 onInstallLocalCpu = vm::installLocalCpuEngine,
+                onCancelInstallLocalCpu = vm::cancelLocalCpuInstall,
                 onStopLocalCpuServer = vm::stopLocalCpuServer,
                 onSearchLocalCpuCatalog = vm::searchLocalCpuCatalog,
                 onDownloadGguf = vm::downloadGgufModel,

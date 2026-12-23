@@ -57,6 +57,7 @@ object PiLocalCpuEngine {
 
     const val DEFAULT_HOST_URL = "http://127.0.0.1:11435"
     private const val GITHUB_LATEST_URL = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
+    private const val GITHUB_RELEASES_URL = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=20"
     private const val PATH_EXPORT =
         "export HOME=/root PATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:\$PATH\""
 
@@ -75,12 +76,13 @@ object PiLocalCpuEngine {
         .build()
 
     private val apiClient = OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
         .build()
 
     private val managedDaemon = AtomicReference<Process?>(null)
     private val activeGgufCall = AtomicReference<Call?>(null)
+    private val activeInstallCall = AtomicReference<Call?>(null)
     private val daemonLogs = ArrayDeque<String>(100)
 
     val CURATED_GGUF_MODELS: List<LlamaCpuCatalogItem> = listOf(
@@ -156,7 +158,11 @@ object PiLocalCpuEngine {
         )
     )
 
-    fun extractCpuAssetUrlFromReleaseJson(releaseJson: String, primaryAbi: String): Pair<String, String>? {
+    fun extractCpuAssetUrlFromReleaseJson(
+        releaseJson: String,
+        primaryAbi: String,
+        allowVulkanFallback: Boolean = false
+    ): Pair<String, String>? {
         if (releaseJson.isBlank()) return null
         val isArm64 = primaryAbi.contains("arm64", ignoreCase = true) ||
             primaryAbi.contains("aarch64", ignoreCase = true)
@@ -166,8 +172,14 @@ object PiLocalCpuEngine {
 
         return runCatching {
             val assets = JSONObject(releaseJson).optJSONArray("assets") ?: return null
-            val excluded = listOf("cuda", "vulkan", "rocm", "sycl", "hip", "kompute", "cudart", "win", "macos")
-            var fallback: Pair<String, String>? = null
+            val excludedOs = listOf("macos", "darwin", "-win-", "-win.", "win32", "win64", "windows", "freebsd")
+            val excludedGpu = buildList {
+                addAll(listOf("cuda", "cudart", "rocm", "sycl", "-hip-", "kompute", "opencl", "metal"))
+                if (!allowVulkanFallback) add("vulkan")
+            }
+
+            var bestPair: Pair<String, String>? = null
+            var bestScore = Int.MIN_VALUE
 
             for (i in 0 until assets.length()) {
                 val obj = assets.optJSONObject(i) ?: continue
@@ -175,28 +187,90 @@ object PiLocalCpuEngine {
                 val lower = name.lowercase()
                 val url = obj.optString("browser_download_url", "").trim()
                 if (url.isEmpty()) continue
-                if (!(lower.endsWith(".tar.gz") || lower.endsWith(".tgz") || lower.endsWith(".tar.zst"))) continue
-                if (excluded.any { lower.contains(it) }) continue
+                val isSupportedArchive = lower.endsWith(".tar.gz") ||
+                    lower.endsWith(".tgz") ||
+                    lower.endsWith(".tar.zst") ||
+                    lower.endsWith(".tar.xz") ||
+                    lower.endsWith(".zip")
+                if (!isSupportedArchive) continue
+                if (excludedOs.any { lower.contains(it) }) continue
+                if (excludedGpu.any { lower.contains(it) }) continue
+                if (lower.startsWith("cudart-")) continue
+
+                val isLinuxOs = lower.contains("ubuntu") || lower.contains("linux") || lower.contains("debian")
+                if (!isLinuxOs) continue
 
                 val archMatches = if (isArm64) {
-                    lower.contains("ubuntu-arm64") || lower.contains("linux-arm64")
+                    lower.contains("arm64") || lower.contains("aarch64")
                 } else {
-                    lower.contains("ubuntu-x64") || lower.contains("ubuntu-x86_64") || lower.contains("linux-x64")
+                    lower.contains("x64") || lower.contains("x86_64") || lower.contains("amd64")
                 }
                 if (!archMatches) continue
 
+                var score = 0
+                if (lower.contains("ubuntu")) score += 40
+                if (!lower.contains("vulkan")) score += 30
+                if (!lower.contains("snapdragon")) score += 15
+                if (lower.contains("cpu")) score += 10
+                if (lower.endsWith(".tar.gz") || lower.endsWith(".tgz") || lower.endsWith(".tar.zst")) score += 8
+
                 val sizeBytes = obj.optLong("size", 0L)
                 val sizeLabel = if (sizeBytes > 0L) PiOllamaManager.formatSizeBytes(sizeBytes) else "~35 MB"
-                val pair = url to sizeLabel
-                if (lower.contains("ubuntu-arm64") || lower.contains("ubuntu-x64")) {
-                    if (!lower.contains("snapdragon")) return pair
-                    fallback = pair
-                } else if (fallback == null) {
-                    fallback = pair
+                if (score > bestScore) {
+                    bestScore = score
+                    bestPair = url to sizeLabel
                 }
             }
-            fallback
+            bestPair
         }.getOrNull()
+    }
+
+    internal fun extractCpuAssetFromReleasesArrayJson(
+        releasesArrayJson: String,
+        primaryAbi: String
+    ): Triple<String, String, Boolean>? {
+        if (releasesArrayJson.isBlank()) return null
+        return runCatching {
+            val arr = JSONArray(releasesArrayJson)
+            for (i in 0 until arr.length()) {
+                val rel = arr.optJSONObject(i) ?: continue
+                val hit = extractCpuAssetUrlFromReleaseJson(rel.toString(), primaryAbi, allowVulkanFallback = false)
+                if (hit != null) return@runCatching Triple(hit.first, hit.second, false)
+            }
+            for (i in 0 until arr.length()) {
+                val rel = arr.optJSONObject(i) ?: continue
+                val hit = extractCpuAssetUrlFromReleaseJson(rel.toString(), primaryAbi, allowVulkanFallback = true)
+                if (hit != null) return@runCatching Triple(hit.first, hit.second, true)
+            }
+            null
+        }.getOrNull()
+    }
+
+    private fun extractAssetUrlFromExpandedHtml(html: String, primaryAbi: String): Triple<String, String, Boolean>? {
+        if (html.isBlank()) return null
+        val isArm64 = primaryAbi.contains("arm64", ignoreCase = true) || primaryAbi.contains("aarch64", ignoreCase = true)
+        val isX64 = primaryAbi.contains("x86_64", ignoreCase = true) || primaryAbi.contains("amd64", ignoreCase = true)
+        if (!isArm64 && !isX64) return null
+        val hrefRegex = Regex("""href=["'](/ggml-org/llama\.cpp/releases/download/[^"']+)["']""", RegexOption.IGNORE_CASE)
+        val fakeAssets = JSONArray()
+        hrefRegex.findAll(html).forEach { m ->
+            val path = m.groupValues[1]
+            val name = path.substringAfterLast('/')
+            fakeAssets.put(
+                JSONObject()
+                    .put("name", name)
+                    .put("browser_download_url", "https://github.com$path")
+                    .put("size", 0L)
+            )
+        }
+        val wrapper = JSONObject().put("assets", fakeAssets).toString()
+        extractCpuAssetUrlFromReleaseJson(wrapper, primaryAbi, allowVulkanFallback = false)?.let {
+            return Triple(it.first, it.second, false)
+        }
+        extractCpuAssetUrlFromReleaseJson(wrapper, primaryAbi, allowVulkanFallback = true)?.let {
+            return Triple(it.first, it.second, true)
+        }
+        return null
     }
 
     fun shouldIncludeLlamaCpuEntry(entryPath: String): Boolean {
@@ -371,11 +445,18 @@ object PiLocalCpuEngine {
         )
     }
 
+    fun cancelActiveInstall(): Boolean {
+        val call = activeInstallCall.getAndSet(null) ?: return false
+        runCatching { call.cancel() }
+        return true
+    }
+
     suspend fun installLlamaCppCpu(
         context: Context,
         distro: LinuxDistro,
         diag: LinuxEnvDiagnostics?,
         launchPlan: LaunchPlan?,
+        onPercent: ((Int?) -> Unit)? = null,
         onProgress: (String) -> Unit
     ): Result<String> = withContext(Dispatchers.IO) {
         if (diag == null || !diag.rootfsInstalled || launchPlan == null) {
@@ -394,6 +475,7 @@ object PiLocalCpuEngine {
         }
 
         try {
+            onPercent?.invoke(null)
             onProgress("consultando última versión ligera CPU de llama.cpp…")
             val relReq = Request.Builder()
                 .url(GITHUB_LATEST_URL)
@@ -401,15 +483,60 @@ object PiLocalCpuEngine {
                 .header("User-Agent", "PiTerminal/1.0")
                 .get()
                 .build()
-            val relRes = ResumableDownloader.executeWithRetry(relReq, client = apiClient, maxRetries = 3) { resp ->
+            val relRes = ResumableDownloader.executeWithRetry(relReq, client = apiClient, maxRetries = 2) { resp ->
                 resp.body?.string().orEmpty()
             }
-            val relJson = relRes.getOrElse { err ->
-                return@withContext Result.failure(IllegalStateException("Error consultando GitHub Releases: ${err.message}"))
+            var resolved: Triple<String, String, Boolean>? = relRes.getOrNull()?.let { relJson ->
+                extractCpuAssetUrlFromReleaseJson(relJson, diag.primaryAbi, allowVulkanFallback = false)?.let {
+                    Triple(it.first, it.second, false)
+                }
             }
-            val (assetUrl, sizeLabel) = extractCpuAssetUrlFromReleaseJson(relJson, diag.primaryAbi)
+
+            if (resolved == null) {
+                onProgress("buscando compilación ${diag.primaryAbi} en releases recientes de llama.cpp…")
+                val listReq = Request.Builder()
+                    .url(GITHUB_RELEASES_URL)
+                    .header("Accept", "application/vnd.github+json")
+                    .header("User-Agent", "PiTerminal/1.0")
+                    .get()
+                    .build()
+                val listRes = ResumableDownloader.executeWithRetry(listReq, client = apiClient, maxRetries = 2) { resp ->
+                    resp.body?.string().orEmpty()
+                }
+                resolved = listRes.getOrNull()?.let { arrJson ->
+                    extractCpuAssetFromReleasesArrayJson(arrJson, diag.primaryAbi)
+                }
+            }
+
+            if (resolved == null) {
+                onProgress("consultando assets web de llama.cpp…")
+                val htmlLatestReq = Request.Builder()
+                    .url("https://github.com/ggml-org/llama.cpp/releases/latest")
+                    .header("User-Agent", "PiTerminal/1.0")
+                    .get()
+                    .build()
+                val finalTagUrl = ResumableDownloader.executeWithRetry(htmlLatestReq, client = apiClient, maxRetries = 1) { resp ->
+                    resp.request.url.toString()
+                }.getOrNull().orEmpty()
+                val tag = finalTagUrl.substringAfter("/releases/tag/", "").substringBefore('?').trim()
+                if (tag.isNotEmpty()) {
+                    val expandedReq = Request.Builder()
+                        .url("https://github.com/ggml-org/llama.cpp/releases/expanded_assets/$tag")
+                        .header("User-Agent", "PiTerminal/1.0")
+                        .get()
+                        .build()
+                    val expandedHtml = ResumableDownloader.executeWithRetry(expandedReq, client = apiClient, maxRetries = 1) { resp ->
+                        resp.body?.string().orEmpty()
+                    }.getOrNull().orEmpty()
+                    resolved = extractAssetUrlFromExpandedHtml(expandedHtml, diag.primaryAbi)
+                }
+            }
+
+            val (assetUrl, sizeLabel, isVulkanFallback) = resolved
                 ?: return@withContext Result.failure(
-                    IllegalStateException("No se encontró binario CPU para ${diag.primaryAbi} en llama.cpp.")
+                    IllegalStateException(
+                        "llama.cpp no publicó paquete Linux precompilado para ${diag.primaryAbi} en los últimos 20 releases; usa «ollama (sin CUDA)» en la misma tarjeta."
+                    )
                 )
 
             onProgress("descargando motor ligero CPU ($sizeLabel)…")
@@ -421,7 +548,9 @@ object PiLocalCpuEngine {
                 client = downloadClient,
                 maxRetries = 5,
                 minExpectedBytes = 512 * 1024L,
+                activeCallRef = activeInstallCall,
                 onProgress = { prog ->
+                    onPercent?.invoke(prog.percent)
                     onProgress("motor CPU ($sizeLabel) · ${prog.statusText}")
                 }
             )
@@ -431,22 +560,33 @@ object PiLocalCpuEngine {
                 )
             }
 
+            onPercent?.invoke(null)
             onProgress("extrayendo motor CPU en /usr/local/llama_cpp…")
             val extractDir = File(diag.rootfsDir, "usr/local/llama_cpp").apply {
                 if (exists()) deleteRecursively()
                 mkdirs()
             }
-            val res = BufferedInputStream(pkgFile.inputStream(), 64 * 1024).use { bis ->
-                val compression = RootfsInstaller.detectCompression(bis, assetUrl)
-                RootfsInstaller.extractOverlayTarStream(
-                    rawStream = bis,
-                    compression = compression,
+            val res = if (assetUrl.lowercase().endsWith(".zip")) {
+                RootfsInstaller.extractOverlayZipFile(
+                    zipFile = pkgFile,
                     targetDir = extractDir,
                     entryFilter = ::shouldIncludeLlamaCpuEntry,
                     onProgress = onProgress
                 )
+            } else {
+                BufferedInputStream(pkgFile.inputStream(), 64 * 1024).use { bis ->
+                    val compression = RootfsInstaller.detectCompression(bis, assetUrl)
+                    RootfsInstaller.extractOverlayTarStream(
+                        rawStream = bis,
+                        compression = compression,
+                        targetDir = extractDir,
+                        entryFilter = ::shouldIncludeLlamaCpuEntry,
+                        onProgress = onProgress
+                    )
+                }
             }
             if (!res.ok) {
+                pkgFile.delete()
                 return@withContext Result.failure(IllegalStateException("Error extrayendo llama.cpp: ${res.message}"))
             }
             pkgFile.delete()
@@ -471,10 +611,14 @@ object PiLocalCpuEngine {
             val serverRootfsPath = "/" + serverFile.absolutePath.removePrefix(diag.rootfsDir).trimStart('/')
             val wrapperFile = File(File(diag.rootfsDir, "usr/local/bin").apply { mkdirs() }, "llama-server")
             wrapperFile.writeText(
-                """#!/bin/sh
-export LD_LIBRARY_PATH="${libDirs}${if (libDirs.isNotEmpty()) ":" else ""}${'$'}{LD_LIBRARY_PATH:-}"
-exec "$serverRootfsPath" "${'$'}@"
-"""
+                buildString {
+                    appendLine("#!/bin/sh")
+                    appendLine("export LD_LIBRARY_PATH=\"${libDirs}${if (libDirs.isNotEmpty()) ":" else ""}${'$'}{LD_LIBRARY_PATH:-}\"")
+                    if (isVulkanFallback) {
+                        appendLine("export GGML_VK_VISIBLE_DEVICES=\"\"")
+                    }
+                    appendLine("exec \"$serverRootfsPath\" \"${'$'}@\"")
+                }
             )
             runCatching { Os.chmod(wrapperFile.absolutePath, 0b111_101_101) }
             modelsDirInRootfs(diag)
@@ -484,16 +628,16 @@ exec "$serverRootfsPath" "${'$'}@"
                 LinuxDistro.ALPINE_321 -> """
                     rm -f /lib/apk/db/lock /var/cache/apk/*.lock 2>/dev/null || true
                     apk update >/dev/null 2>&1 || true
-                    apk add --no-cache gcompat libstdc++ libgcc libgomp ca-certificates >/dev/null 2>&1 || true
+                    apk add --no-cache gcompat libstdc++ libgcc libgomp ca-certificates ${if (isVulkanFallback) "vulkan-loader" else ""} >/dev/null 2>&1 || true
                 """.trimIndent()
                 LinuxDistro.DEBIAN_BOOKWORM, LinuxDistro.DEBIAN_12 -> """
-                    if [ ! -f /usr/lib/aarch64-linux-gnu/libgomp.so.1 ] && [ ! -f /usr/lib/x86_64-linux-gnu/libgomp.so.1 ]; then
+                    if [ ! -f /usr/lib/aarch64-linux-gnu/libgomp.so.1 ] && [ ! -f /usr/lib/x86_64-linux-gnu/libgomp.so.1 ] ${if (isVulkanFallback) "|| [ ! -f /usr/lib/aarch64-linux-gnu/libvulkan.so.1 ]" else ""}; then
                       export DEBIAN_FRONTEND=noninteractive
                       mkdir -p /etc/apt/apt.conf.d /var/lib/apt/lists/partial /var/cache/apt/archives/partial /tmp
                       printf 'APT::Sandbox::User "root";\nDPkg::Lock::Timeout "60";\n' > /etc/apt/apt.conf.d/99pi-proot
                       rm -f /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock
                       apt-get -o APT::Sandbox::User=root update >/dev/null 2>&1 || true
-                      apt-get -o APT::Sandbox::User=root install -y --no-install-recommends libgomp1 ca-certificates >/dev/null 2>&1 || true
+                      apt-get -o APT::Sandbox::User=root install -y --no-install-recommends libgomp1 ca-certificates ${if (isVulkanFallback) "libvulkan1" else ""} >/dev/null 2>&1 || true
                     fi
                 """.trimIndent()
             }

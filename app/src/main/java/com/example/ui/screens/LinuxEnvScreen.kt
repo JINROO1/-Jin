@@ -24,6 +24,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
@@ -66,7 +67,9 @@ fun LinuxEnvScreen(
     onSelfCheckProot: () -> Unit,
     onOpenOllamaManager: () -> Unit = {},
     onInstallOllama: () -> Unit = {},
+    onCancelOllamaInstall: () -> Unit = {},
     onInstallLocalCpu: () -> Unit = {},
+    onCancelLocalCpuInstall: () -> Unit = {},
     onCopy: (String, String) -> Unit
 ) {
     val palette = PiTheme.palette
@@ -275,12 +278,12 @@ fun LinuxEnvScreen(
                         )
                     }
                 }
-                if (state.rootfsStatus.isNotBlank()) {
-                    Text(
-                        text = if (state.rootfsBusy) "⟳ ${state.rootfsStatus}" else "ℹ ${state.rootfsStatus}",
-                        fontFamily = JetBrainsMonoFamily,
-                        fontSize = 11.sp,
-                        color = if (state.rootfsBusy) palette.accents.amber else palette.accents.cyan
+                if (state.rootfsBusy || state.rootfsStatus.isNotBlank()) {
+                    EnvDownloadProgressBlock(
+                        title = "Linux (${state.distro.label})",
+                        busy = state.rootfsBusy,
+                        percent = state.rootfsPercent,
+                        statusText = state.rootfsStatus.ifBlank { "preparando descarga…" }
                     )
                 }
                 FlowRow(
@@ -365,7 +368,7 @@ fun LinuxEnvScreen(
             DiagRow(
                 "Motor CPU (llama.cpp)",
                 when {
-                    state.localCpuInstallBusy -> "⟳ descargando…"
+                    state.localCpuInstallBusy -> state.localCpuInstallPercent?.let { "⟳ $it%" } ?: "⟳ conectando…"
                     state.localCpuServerAlive -> "● activo :11435 (${state.localCpuGgufModels.size} GGUF)"
                     state.localCpuInstalled -> "✔ listo (${state.localCpuGgufModels.size} GGUF)"
                     else -> "○ sin instalar (~35 MB)"
@@ -379,7 +382,7 @@ fun LinuxEnvScreen(
             DiagRow(
                 "Ollama (sin CUDA)",
                 when {
-                    state.ollamaInstallBusy -> "⟳ descargando…"
+                    state.ollamaInstallBusy -> state.ollamaInstallPercent?.let { "⟳ $it%" } ?: "⟳ conectando…"
                     state.ollamaServerAlive -> "● activo :11434 (${state.ollamaLocalModels.size} modelos)"
                     state.ollamaInstalled -> "✔ instalado${if (state.ollamaCliVersion.isNotBlank()) " (${state.ollamaCliVersion})" else ""}"
                     else -> "○ opcional (~150 MB en disco)"
@@ -390,13 +393,24 @@ fun LinuxEnvScreen(
                     else -> palette.dim
                 }
             )
-            val statusMsg = state.localCpuStatusText.ifBlank { state.ollamaStatusText }
-            if (statusMsg.isNotBlank()) {
-                Text(
-                    text = statusMsg,
-                    fontFamily = JetBrainsMonoFamily,
-                    fontSize = 10.5.sp,
-                    color = if (statusMsg.startsWith("✖")) palette.accents.red else palette.accents.cyan
+            if (state.localCpuInstallBusy || state.localCpuStatusText.isNotBlank()) {
+                EnvDownloadProgressBlock(
+                    title = "Motor CPU (llama.cpp)",
+                    busy = state.localCpuInstallBusy,
+                    percent = state.localCpuInstallPercent,
+                    statusText = state.localCpuStatusText.ifBlank { "consultando binario CPU…" },
+                    onCancel = if (state.localCpuInstallBusy) onCancelLocalCpuInstall else null,
+                    cancelTag = "env_cancel_cpu_btn"
+                )
+            }
+            if (state.ollamaInstallBusy || state.ollamaStatusText.isNotBlank()) {
+                EnvDownloadProgressBlock(
+                    title = "Ollama (sin CUDA)",
+                    busy = state.ollamaInstallBusy,
+                    percent = state.ollamaInstallPercent,
+                    statusText = state.ollamaStatusText.ifBlank { "preparando descarga…" },
+                    onCancel = if (state.ollamaInstallBusy) onCancelOllamaInstall else null,
+                    cancelTag = "env_cancel_ollama_btn"
                 )
             }
             FlowRow(
@@ -405,7 +419,7 @@ fun LinuxEnvScreen(
             ) {
                 PiActionChip(
                     label = when {
-                        state.localCpuInstallBusy -> "descargando motor…"
+                        state.localCpuInstallBusy -> state.localCpuInstallPercent?.let { "motor CPU ($it%)…" } ?: "descargando motor…"
                         state.localCpuInstalled -> "↻ actualizar CPU (~35 MB)"
                         else -> "⚡ motor CPU (~35 MB)"
                     },
@@ -417,7 +431,7 @@ fun LinuxEnvScreen(
                 )
                 PiActionChip(
                     label = when {
-                        state.ollamaInstallBusy -> "descargando ollama…"
+                        state.ollamaInstallBusy -> state.ollamaInstallPercent?.let { "ollama ($it%)…" } ?: "descargando ollama…"
                         state.ollamaInstalled -> "↻ actualizar ollama"
                         else -> "🦙 ollama (sin CUDA)"
                     },
@@ -634,5 +648,88 @@ private fun EnvToggleRow(label: String, checked: Boolean, onToggle: () -> Unit) 
                 uncheckedTrackColor = palette.border
             )
         )
+    }
+}
+
+@Composable
+private fun EnvDownloadProgressBlock(
+    title: String,
+    busy: Boolean,
+    percent: Int?,
+    statusText: String,
+    onCancel: (() -> Unit)? = null,
+    cancelTag: String = ""
+) {
+    val palette = PiTheme.palette
+    val isError = statusText.startsWith("✖")
+    val isOk = statusText.startsWith("✔")
+    val accent = when {
+        isError -> palette.accents.red
+        busy -> palette.accents.amber
+        isOk -> palette.accents.green
+        else -> palette.accents.cyan
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(accent.copy(alpha = 0.08f))
+            .border(1.dp, accent.copy(alpha = 0.42f), RoundedCornerShape(10.dp))
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = when {
+                    busy && percent != null -> "⟳ $title · $percent%"
+                    busy -> "⟳ $title"
+                    else -> title
+                },
+                fontFamily = JetBrainsMonoFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 10.5.sp,
+                color = accent,
+                modifier = Modifier.weight(1f)
+            )
+            if (busy && onCancel != null) {
+                PiActionChip(
+                    label = "⏸ pausar",
+                    fg = palette.accents.amber,
+                    bg = palette.bg1,
+                    border = palette.accents.amber.copy(alpha = 0.55f),
+                    tag = cancelTag.ifBlank { "env_cancel_dl" },
+                    onClick = onCancel
+                )
+            }
+        }
+        if (busy) {
+            if (percent != null) {
+                LinearProgressIndicator(
+                    progress = { (percent / 100f).coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth(),
+                    color = accent,
+                    trackColor = palette.bg0
+                )
+            } else {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = accent,
+                    trackColor = palette.bg0
+                )
+            }
+        }
+        if (statusText.isNotBlank()) {
+            Text(
+                text = statusText,
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 10.5.sp,
+                lineHeight = 14.5.sp,
+                color = if (isError) palette.accents.red else palette.text
+            )
+        }
     }
 }

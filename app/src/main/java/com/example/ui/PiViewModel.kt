@@ -1866,11 +1866,13 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             _state.update {
                 it.copy(
                     ollamaInstallBusy = true,
+                    ollamaInstallPercent = null,
                     ollamaBusy = true,
                     ollamaStatusText = "preparando descarga de Ollama (${diag.primaryAbi})…"
                 )
             }
             PiBackgroundService.updateStatus(getApplication(), "Descargando Ollama en ${distro.key}…")
+            var lastNotifPct = -1
             try {
                 val res = PiOllamaManager.installOllamaInRootfs(
                     context = getApplication(),
@@ -1878,6 +1880,13 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                     diag = diag,
                     launchPlan = plan,
                     hostUrl = host,
+                    onPercent = { pct ->
+                        _state.update { it.copy(ollamaInstallPercent = pct) }
+                        if (pct != null && pct / 5 != lastNotifPct) {
+                            lastNotifPct = pct / 5
+                            PiBackgroundService.updateStatus(getApplication(), "Descargando Ollama ($pct%)…")
+                        }
+                    },
                     onProgress = { msg ->
                         _state.update { it.copy(ollamaStatusText = msg) }
                     }
@@ -1892,6 +1901,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                     _state.update {
                         it.copy(
                             ollamaInstallBusy = false,
+                            ollamaInstallPercent = null,
                             ollamaBusy = false,
                             ollamaInstalled = true,
                             ollamaStatusText = msg
@@ -1905,6 +1915,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                     _state.update {
                         it.copy(
                             ollamaInstallBusy = false,
+                            ollamaInstallPercent = null,
                             ollamaBusy = false,
                             ollamaStatusText = "✖ $err",
                             ollamaLogs = PiOllamaManager.recentLogs()
@@ -1912,9 +1923,24 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             } finally {
-                _state.update { it.copy(ollamaInstallBusy = false, ollamaBusy = false) }
+                _state.update { it.copy(ollamaInstallBusy = false, ollamaInstallPercent = null, ollamaBusy = false) }
                 syncBgServiceIdle()
             }
+        }
+    }
+
+    fun cancelOllamaInstall() {
+        if (PiOllamaManager.cancelActiveInstall()) {
+            _state.update {
+                it.copy(
+                    ollamaInstallBusy = false,
+                    ollamaInstallPercent = null,
+                    ollamaBusy = false,
+                    ollamaStatusText = "descarga de Ollama pausada (progreso guardado para reanudar)"
+                )
+            }
+            PiSoundSynth.tick()
+            showToast("descarga pausada (.part guardado)", "⏸")
         }
     }
 
@@ -2231,16 +2257,25 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     localEngineMode = "cpu_lite",
                     localCpuInstallBusy = true,
-                    localCpuStatusText = "descargando motor ligero CPU (${diag.primaryAbi})…"
+                    localCpuInstallPercent = null,
+                    localCpuStatusText = "consultando binario CPU (${diag.primaryAbi})…"
                 )
             }
             PiBackgroundService.updateStatus(getApplication(), "Descargando llama.cpp CPU…")
+            var lastNotifPct = -1
             try {
                 val res = PiLocalCpuEngine.installLlamaCppCpu(
                     context = getApplication(),
                     distro = distro,
                     diag = diag,
                     launchPlan = plan,
+                    onPercent = { pct ->
+                        _state.update { it.copy(localCpuInstallPercent = pct) }
+                        if (pct != null && pct / 5 != lastNotifPct) {
+                            lastNotifPct = pct / 5
+                            PiBackgroundService.updateStatus(getApplication(), "Descargando motor CPU ($pct%)…")
+                        }
+                    },
                     onProgress = { msg ->
                         _state.update { it.copy(localCpuStatusText = msg) }
                     }
@@ -2255,6 +2290,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                     _state.update {
                         it.copy(
                             localCpuInstallBusy = false,
+                            localCpuInstallPercent = null,
                             localCpuInstalled = true,
                             localCpuStatusText = msg,
                             localCpuLogs = PiLocalCpuEngine.recentLogs()
@@ -2268,15 +2304,30 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                     _state.update {
                         it.copy(
                             localCpuInstallBusy = false,
+                            localCpuInstallPercent = null,
                             localCpuStatusText = "✖ $err",
                             localCpuLogs = PiLocalCpuEngine.recentLogs()
                         )
                     }
                 }
             } finally {
-                _state.update { it.copy(localCpuInstallBusy = false) }
+                _state.update { it.copy(localCpuInstallBusy = false, localCpuInstallPercent = null) }
                 syncBgServiceIdle()
             }
+        }
+    }
+
+    fun cancelLocalCpuInstall() {
+        if (PiLocalCpuEngine.cancelActiveInstall()) {
+            _state.update {
+                it.copy(
+                    localCpuInstallBusy = false,
+                    localCpuInstallPercent = null,
+                    localCpuStatusText = "descarga de motor CPU pausada (progreso guardado para reanudar)"
+                )
+            }
+            PiSoundSynth.tick()
+            showToast("descarga pausada (.part guardado)", "⏸")
         }
     }
 
@@ -2770,15 +2821,36 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         val diag = _state.value.envDiagnostics ?: inspectCurrentEnv(distro)
         val targetDir = File(getApplication<Application>().filesDir, "rootfs/${distro.key}")
         prefs.saveDistro(distro)
-        _state.update { it.copy(distro = distro, rootfsBusy = true, rootfsStatus = "iniciando ${distro.label}…") }
+        _state.update {
+            it.copy(
+                distro = distro,
+                rootfsBusy = true,
+                rootfsPercent = null,
+                rootfsStatus = "iniciando ${distro.label}…"
+            )
+        }
         PiBackgroundService.updateStatus(getApplication(), "Instalando ${distro.key}…")
         viewModelScope.launch {
-            val res = RootfsInstaller.installDistroFromOfficialCdn(getApplication(), distro, diag.primaryAbi, targetDir) { msg ->
-                _state.update { it.copy(rootfsStatus = msg) }
-            }
+            var lastNotifPct = -1
+            val res = RootfsInstaller.installDistroFromOfficialCdn(
+                context = getApplication(),
+                distro = distro,
+                primaryAbi = diag.primaryAbi,
+                targetDir = targetDir,
+                onPercent = { pct ->
+                    _state.update { it.copy(rootfsPercent = pct) }
+                    if (pct != null && pct / 5 != lastNotifPct) {
+                        lastNotifPct = pct / 5
+                        PiBackgroundService.updateStatus(getApplication(), "Instalando ${distro.key} ($pct%)…")
+                    }
+                },
+                onProgress = { msg ->
+                    _state.update { it.copy(rootfsStatus = msg) }
+                }
+            )
             val nextDiag = inspectCurrentEnv(distro)
             rebuildLaunchPlan(distro = distro, diag = nextDiag)
-            _state.update { it.copy(rootfsBusy = false, rootfsStatus = res.message) }
+            _state.update { it.copy(rootfsBusy = false, rootfsPercent = null, rootfsStatus = res.message) }
             syncBgServiceIdle()
             if (res.ok) {
                 PiSoundSynth.chime()

@@ -53,6 +53,7 @@ internal fun LocalCpuManagerSection(
     state: PiUiState,
     rootfsInstalled: Boolean,
     onInstallLocalCpu: () -> Unit,
+    onCancelInstallLocalCpu: () -> Unit = {},
     onStopServer: () -> Unit,
     onRefresh: () -> Unit,
     onSearchCatalog: (query: String, category: String) -> Unit,
@@ -124,11 +125,43 @@ internal fun LocalCpuManagerSection(
             )
 
             if (state.localCpuInstallBusy) {
-                LinearProgressIndicator(
+                val cpuPct = state.localCpuInstallPercent
+                Row(
                     modifier = Modifier.fillMaxWidth(),
-                    color = palette.pri,
-                    trackColor = palette.bg0
-                )
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (cpuPct != null) {
+                        LinearProgressIndicator(
+                            progress = { (cpuPct / 100f).coerceIn(0f, 1f) },
+                            modifier = Modifier.weight(1f),
+                            color = palette.pri,
+                            trackColor = palette.bg0
+                        )
+                        Text(
+                            text = "$cpuPct%",
+                            fontFamily = JetBrainsMonoFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.5.sp,
+                            color = palette.accents.amber
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            modifier = Modifier.weight(1f),
+                            color = palette.pri,
+                            trackColor = palette.bg0
+                        )
+                    }
+                    LocalActionBtn(
+                        label = "⏸ pausar",
+                        fg = palette.accents.amber,
+                        bg = palette.bg1,
+                        border = palette.accents.amber.copy(alpha = 0.55f),
+                        enabled = true,
+                        tag = "cpu_lite_pause_install_btn",
+                        onClick = onCancelInstallLocalCpu
+                    )
+                }
             }
 
             FlowRow(
@@ -137,7 +170,7 @@ internal fun LocalCpuManagerSection(
             ) {
                 LocalActionBtn(
                     label = when {
-                        state.localCpuInstallBusy -> "⏳ descargando motor…"
+                        state.localCpuInstallBusy -> state.localCpuInstallPercent?.let { "⏳ descargando ($it%)…" } ?: "⏳ conectando…"
                         state.localCpuInstalled -> "↻ actualizar motor CPU"
                         rootfsInstalled -> "⬇ descargar motor CPU (~35 MB)"
                         else -> "⬇ instalar linux + motor CPU"

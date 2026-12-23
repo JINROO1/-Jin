@@ -95,6 +95,7 @@ object PiOllamaManager {
 
     private val managedDaemon = AtomicReference<Process?>(null)
     private val activePullCall = AtomicReference<Call?>(null)
+    private val activeInstallCall = AtomicReference<Call?>(null)
     private val daemonLogRing = ArrayDeque<String>(120)
 
     val CURATED_CATALOG: List<OllamaCatalogModel> = listOf(
@@ -591,12 +592,19 @@ object PiOllamaManager {
         return HttpProbe(alive = alive, version = version, models = models, running = running, error = err)
     }
 
+    fun cancelActiveInstall(): Boolean {
+        val call = activeInstallCall.getAndSet(null) ?: return false
+        runCatching { call.cancel() }
+        return true
+    }
+
     suspend fun installOllamaInRootfs(
         context: Context,
         distro: LinuxDistro,
         diag: LinuxEnvDiagnostics?,
         launchPlan: LaunchPlan?,
         hostUrl: String = DEFAULT_HOST_URL,
+        onPercent: ((Int?) -> Unit)? = null,
         onProgress: (String) -> Unit
     ): Result<String> = withContext(Dispatchers.IO) {
         if (diag == null || !diag.rootfsInstalled || launchPlan == null) {
@@ -617,6 +625,7 @@ object PiOllamaManager {
             var lastFailure = ""
 
             for (url in urls) {
+                onPercent?.invoke(null)
                 onProgress("conectando (${url.substringAfterLast('/')})…")
                 val urlHash = (url.hashCode() and 0x7FFFFFFF).toString(16)
                 val pkgFile = File(context.cacheDir, "ollama_${arch}_$urlHash.pkg")
@@ -625,14 +634,18 @@ object PiOllamaManager {
                     destFile = pkgFile,
                     maxRetries = 5,
                     minExpectedBytes = 1024L * 1024L,
+                    activeCallRef = activeInstallCall,
                     onProgress = { prog ->
+                        onPercent?.invoke(prog.percent)
                         onProgress("Ollama ($arch) · ${prog.statusText}")
                     }
                 )
                 if (!dl.ok) {
                     lastFailure = dl.error ?: "error descargando ${url.substringAfterLast('/')}"
+                    if (dl.canceled) break
                     continue
                 }
+                onPercent?.invoke(null)
                 onProgress("extrayendo CPU sin CUDA (${url.substringAfterLast('/')})…")
                 val extractRes = BufferedInputStream(pkgFile.inputStream(), 64 * 1024).use { bis ->
                     val compression = RootfsInstaller.detectCompression(bis, url)

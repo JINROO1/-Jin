@@ -24,7 +24,9 @@ data class ResumableDownloadProgress(
     val resumedFromBytes: Long,
     val attempt: Int,
     val maxAttempts: Int,
-    val statusText: String
+    val statusText: String,
+    val bytesPerSec: Long = 0L,
+    val speedLabel: String = ""
 )
 
 data class ResumableDownloadResult(
@@ -292,6 +294,9 @@ object ResumableDownloader {
                     val buf = ByteArray(32 * 1024)
                     var bytesSoFar = currentOffset
                     var lastReportMs = 0L
+                    var speedWindowStartMs = System.currentTimeMillis()
+                    var speedWindowBytes = 0L
+                    var currentSpeedBps = 0L
 
                     body.byteStream().use { input ->
                         FileOutputStream(partFile, appendMode).use { out ->
@@ -305,9 +310,17 @@ object ResumableDownloader {
                                 if (n > 0) {
                                     out.write(buf, 0, n)
                                     bytesSoFar += n
+                                    speedWindowBytes += n
                                     val now = System.currentTimeMillis()
-                                    if (now - lastReportMs >= 280L || (expectedTotal != null && bytesSoFar >= expectedTotal)) {
+                                    val windowMs = now - speedWindowStartMs
+                                    if (windowMs >= 750L) {
+                                        currentSpeedBps = ((speedWindowBytes * 1000L) / windowMs).coerceAtLeast(0L)
+                                        speedWindowBytes = 0L
+                                        speedWindowStartMs = now
+                                    }
+                                    if (lastReportMs == 0L || now - lastReportMs >= 250L || (expectedTotal != null && bytesSoFar >= expectedTotal)) {
                                         lastReportMs = now
+                                        val speedText = if (currentSpeedBps > 0L) "${formatBytes(currentSpeedBps)}/s" else ""
                                         val pct = expectedTotal?.takeIf { it > 0L }?.let {
                                             ((bytesSoFar * 100L) / it).toInt().coerceIn(0, 100)
                                         }
@@ -316,7 +329,10 @@ object ResumableDownloader {
                                             if (pct != null) append(" ($pct%)")
                                             append(" · ${formatBytes(bytesSoFar)}")
                                             if (expectedTotal != null && expectedTotal > 0L) {
-                                                append("/${formatBytes(expectedTotal)}")
+                                                append(" / ${formatBytes(expectedTotal)}")
+                                            }
+                                            if (speedText.isNotEmpty()) {
+                                                append(" · $speedText")
                                             }
                                             if (initialOffset > 0L && appendMode) {
                                                 append(" · reanudado")
@@ -330,7 +346,9 @@ object ResumableDownloader {
                                                 resumedFromBytes = initialOffset,
                                                 attempt = attempt,
                                                 maxAttempts = totalAttempts,
-                                                statusText = label
+                                                statusText = label,
+                                                bytesPerSec = currentSpeedBps,
+                                                speedLabel = speedText
                                             )
                                         )
                                     }

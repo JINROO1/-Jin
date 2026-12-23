@@ -826,6 +826,37 @@ class PiRobolectricTest {
         val x64Pick = cpu.extractCpuAssetUrlFromReleaseJson(relJson, "x86_64")
         assertEquals("https://example.com/x64.tar.gz", x64Pick?.first)
 
+        val cpuTokenRel = """
+            {
+              "tag_name": "b12328",
+              "assets": [
+                {"name":"llama-b12328-bin-ubuntu-cpu-arm64.tar.gz","size":38000000,"browser_download_url":"https://example.com/cpu-arm64.tar.gz"}
+              ]
+            }
+        """.trimIndent()
+        assertEquals("https://example.com/cpu-arm64.tar.gz", cpu.extractCpuAssetUrlFromReleaseJson(cpuTokenRel, "arm64-v8a")?.first)
+
+        val releasesArray = """
+            [
+              {"tag_name":"b9999","assets":[{"name":"llama-b9999-bin-ubuntu-x64.tar.gz","size":40000000,"browser_download_url":"https://example.com/x64.tar.gz"}]},
+              {"tag_name":"b9998","assets":[{"name":"llama-b9998-bin-linux-aarch64.zip","size":35000000,"browser_download_url":"https://example.com/arm64.zip"}]}
+            ]
+        """.trimIndent()
+        val arrayPick = cpu.extractCpuAssetFromReleasesArrayJson(releasesArray, "arm64-v8a")
+        assertNotNull(arrayPick)
+        assertEquals("https://example.com/arm64.zip", arrayPick!!.first)
+        assertFalse(arrayPick.third)
+
+        val vulkanOnlyArray = """
+            [
+              {"tag_name":"b9999","assets":[{"name":"llama-b9999-bin-ubuntu-vulkan-arm64.tar.gz","size":45000000,"browser_download_url":"https://example.com/vk-arm64.tar.gz"}]}
+            ]
+        """.trimIndent()
+        val vkPick = cpu.extractCpuAssetFromReleasesArrayJson(vulkanOnlyArray, "arm64-v8a")
+        assertNotNull(vkPick)
+        assertEquals("https://example.com/vk-arm64.tar.gz", vkPick!!.first)
+        assertTrue(vkPick.third)
+
         val hfSearchJson = """
             [
               {"id":"Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF","downloads":54321},
@@ -929,6 +960,7 @@ class PiRobolectricTest {
         serverThread.isDaemon = true
         serverThread.start()
 
+        val progressEvents = mutableListOf<com.example.engine.ResumableDownloadProgress>()
         val tempDir = File(appContext().cacheDir, "dl_test_${System.currentTimeMillis()}").apply { mkdirs() }
         try {
             val dest = File(tempDir, "model.bin")
@@ -936,7 +968,8 @@ class PiRobolectricTest {
             val result = com.example.engine.ResumableDownloader.downloadFileResumable(
                 url = url,
                 destFile = dest,
-                maxRetries = 3
+                maxRetries = 3,
+                onProgress = { progressEvents += it }
             )
             assertTrue("Expected download to succeed after resume, error=${result.error}", result.ok)
             assertEquals(2, result.attempts)
@@ -945,6 +978,7 @@ class PiRobolectricTest {
             assertFalse(File(tempDir, "model.bin.meta").exists())
             assertTrue(seenRanges.any { it.contains("bytes=400-") })
             assertTrue(seenIfRanges.any { it.contains("\"v1\"") })
+            assertTrue("Expected 100% progress event", progressEvents.any { it.percent == 100 })
 
             // Test 416 promotion when .part already contains all 1000 bytes
             val dest416 = File(tempDir, "complete.bin")

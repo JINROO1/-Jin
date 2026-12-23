@@ -69,6 +69,7 @@ object RootfsInstaller {
         distro: LinuxDistro,
         primaryAbi: String,
         targetDir: File,
+        onPercent: ((Int?) -> Unit)? = null,
         onProgress: (String) -> Unit
     ): InstallResult {
         val (label, pair) = when (distro) {
@@ -76,17 +77,18 @@ object RootfsInstaller {
             LinuxDistro.DEBIAN_BOOKWORM -> "Ubuntu Base 24.04" to ubuntuBaseUrlForAbi(primaryAbi)
             LinuxDistro.DEBIAN_12 -> "Debian 12" to debianBookwormUrlForAbi(primaryAbi)
         }
-        return installFromUrl(context, label, pair.first, pair.second, targetDir, onProgress)
+        return installFromUrl(context, label, pair.first, pair.second, targetDir, onPercent, onProgress)
     }
 
     suspend fun installAlpineFromOfficialCdn(
         context: Context,
         primaryAbi: String,
         targetDir: File,
+        onPercent: ((Int?) -> Unit)? = null,
         onProgress: (String) -> Unit
     ): InstallResult {
         val (arch, url) = alpineMiniRootfsUrlForAbi(primaryAbi)
-        return installFromUrl(context, "Alpine 3.21", arch, url, targetDir, onProgress)
+        return installFromUrl(context, "Alpine 3.21", arch, url, targetDir, onPercent, onProgress)
     }
 
     private suspend fun installFromUrl(
@@ -95,8 +97,10 @@ object RootfsInstaller {
         arch: String,
         url: String,
         targetDir: File,
+        onPercent: ((Int?) -> Unit)? = null,
         onProgress: (String) -> Unit
     ): InstallResult = withContext(Dispatchers.IO) {
+        onPercent?.invoke(null)
         onProgress("conectando ($label · $arch)…")
         val urlHash = (url.hashCode() and 0x7FFFFFFF).toString(16)
         val pkgFile = File(context.cacheDir, "rootfs_${arch}_$urlHash.pkg")
@@ -107,6 +111,7 @@ object RootfsInstaller {
                 maxRetries = 5,
                 minExpectedBytes = 64 * 1024L,
                 onProgress = { prog ->
+                    onPercent?.invoke(prog.percent)
                     onProgress("descargando $label ($arch) · ${prog.statusText}")
                 }
             )
@@ -116,6 +121,7 @@ object RootfsInstaller {
                     message = "error descargando $label ($arch): ${dl.error ?: "fallo de red"}"
                 )
             }
+            onPercent?.invoke(null)
             onProgress("extrayendo $label en ${targetDir.name}…")
             val extractRes = BufferedInputStream(pkgFile.inputStream(), 32 * 1024).use { bis ->
                 val compression = detectCompression(bis, url)
@@ -252,6 +258,55 @@ object RootfsInstaller {
         return InstallResult(
             ok = extracted > 0,
             message = if (extracted > 0) "extraídos $extracted archivos en ${targetDir.name}" else "archivo vacío o sin entradas",
+            filesExtracted = extracted
+        )
+    }
+
+    internal fun extractOverlayZipFile(
+        zipFile: File,
+        targetDir: File,
+        entryFilter: ((String) -> Boolean)? = null,
+        onProgress: (String) -> Unit
+    ): InstallResult {
+        targetDir.mkdirs()
+        val canonicalRoot = targetDir.canonicalPath
+        var extracted = 0
+        val copyBuf = ByteArray(32 * 1024)
+        java.util.zip.ZipInputStream(BufferedInputStream(zipFile.inputStream(), 32 * 1024)).use { zis ->
+            while (true) {
+                val entry = zis.nextEntry ?: break
+                val norm = entry.name.removePrefix("./").trimStart('/')
+                if (norm.isEmpty() || (entryFilter != null && !entryFilter(norm))) {
+                    zis.closeEntry()
+                    continue
+                }
+                val outFile = File(targetDir, norm)
+                if (!outFile.canonicalPath.startsWith(canonicalRoot + File.separator)) {
+                    zis.closeEntry()
+                    continue
+                }
+                if (entry.isDirectory) {
+                    outFile.mkdirs()
+                } else {
+                    outFile.parentFile?.mkdirs()
+                    outFile.outputStream().use { fos ->
+                        while (true) {
+                            val r = zis.read(copyBuf)
+                            if (r <= 0) break
+                            fos.write(copyBuf, 0, r)
+                        }
+                    }
+                    extracted++
+                    if (extracted % 25 == 0) {
+                        onProgress("extrayendo… ($extracted archivos)")
+                    }
+                }
+                zis.closeEntry()
+            }
+        }
+        return InstallResult(
+            ok = extracted > 0,
+            message = if (extracted > 0) "extraídos $extracted archivos en ${targetDir.name}" else "archivo zip vacío o sin entradas",
             filesExtracted = extracted
         )
     }
