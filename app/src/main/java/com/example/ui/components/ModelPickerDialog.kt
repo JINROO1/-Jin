@@ -251,7 +251,7 @@ fun ModelPickerDialog(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    text = if (ollamaInstalled) "🦙 Ollama: gestionar / buscar modelos" else "⬇ descargar Ollama y modelos locales",
+                    text = if (ollamaInstalled) "⚡ IA local: gestionar / buscar modelos (CPU / Ollama)" else "⬇ IA local ligera (~35 MB) o Ollama",
                     fontFamily = JetBrainsMonoFamily,
                     fontWeight = FontWeight.Bold,
                     fontSize = 11.sp,

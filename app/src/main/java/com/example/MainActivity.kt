@@ -367,6 +367,7 @@ private fun PiTerminalAppShell(
                                 onSelfCheckProot = vm::runProotSelfCheck,
                                 onOpenOllamaManager = { vm.setOllamaDialogOpen(true) },
                                 onInstallOllama = vm::installOllama,
+                                onInstallLocalCpu = vm::installLocalCpuEngine,
                                 onCopy = vm::copyToClipboard
                             )
                             PiTab.TOKENS -> TokensScreen(onCopyHex = vm::copyToClipboard)
@@ -433,9 +434,9 @@ private fun PiTerminalAppShell(
             ProviderSettingsDialog(
                 initialConfig = state.providerConfig,
                 hasStoredKeyFor = vm::hasStoredKeyFor,
-                ollamaInstalled = state.ollamaInstalled,
-                ollamaServerAlive = state.ollamaServerAlive,
-                ollamaLocalCount = state.ollamaLocalModels.size,
+                ollamaInstalled = state.ollamaInstalled || state.localCpuInstalled,
+                ollamaServerAlive = state.ollamaServerAlive || state.localCpuServerAlive,
+                ollamaLocalCount = state.ollamaLocalModels.size + state.localCpuGgufModels.size,
                 onOpenOllamaManager = { hintUrl ->
                     vm.setProviderDialogOpen(false)
                     vm.setOllamaDialogOpen(true, initialHostUrl = hintUrl)
@@ -534,7 +535,7 @@ private fun PiTerminalAppShell(
             }
             val modelsToShow = when {
                 isOllamaActive -> {
-                    val local = state.ollamaLocalModels.map { it.name }
+                    val local = state.ollamaLocalModels.map { it.name } + state.localCpuGgufModels.map { it.filename }
                     (local + listOf(state.activeModel)).filter { it.isNotBlank() }.distinct()
                 }
                 bansosEnabled -> state.extProviderModels
@@ -547,8 +548,8 @@ private fun PiTerminalAppShell(
                 bansosDaemonAlive = state.bansosDaemonAlive,
                 bansosBusy = state.bansosPickerBusy,
                 isOllamaActive = isOllamaActive,
-                ollamaInstalled = state.ollamaInstalled,
-                ollamaServerAlive = state.ollamaServerAlive,
+                ollamaInstalled = state.ollamaInstalled || state.localCpuInstalled,
+                ollamaServerAlive = state.ollamaServerAlive || state.localCpuServerAlive,
                 providerLabel = state.providerConfig.provider.label,
                 onSelectModel = vm::selectModelFromPicker,
                 onRefreshModels = vm::refreshBansosModelsForPicker,
@@ -565,7 +566,7 @@ private fun PiTerminalAppShell(
             )
         }
 
-        // Gestor completo de Ollama (descarga, servidor local, búsqueda y pull de modelos)
+        // Gestor completo de IA local (motor CPU ligero ~35 MB + Ollama sin CUDA)
         if (state.ollamaDialogOpen) {
             OllamaManagerDialog(
                 state = state,
@@ -579,6 +580,14 @@ private fun PiTerminalAppShell(
                 onCancelPull = vm::cancelOllamaPull,
                 onDeleteModel = vm::deleteOllamaModel,
                 onUseModel = { tag -> vm.useOllamaModel(tag, closeDialogs = true) },
+                onSelectEngineMode = vm::setLocalEngineMode,
+                onInstallLocalCpu = vm::installLocalCpuEngine,
+                onStopLocalCpuServer = vm::stopLocalCpuServer,
+                onSearchLocalCpuCatalog = vm::searchLocalCpuCatalog,
+                onDownloadGguf = vm::downloadGgufModel,
+                onCancelGgufDownload = vm::cancelGgufDownload,
+                onDeleteGguf = vm::deleteGgufModel,
+                onUseGguf = { fname -> vm.useLocalCpuGgufModel(fname, closeDialogs = true) },
                 onOpenLinuxEnv = { vm.selectTab(PiTab.ENTORNO) },
                 onDismiss = { vm.setOllamaDialogOpen(false) }
             )

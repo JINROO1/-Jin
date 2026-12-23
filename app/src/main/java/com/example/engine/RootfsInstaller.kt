@@ -257,10 +257,11 @@ object RootfsInstaller {
         rawStream: InputStream,
         compression: Compression,
         targetDir: File,
+        entryFilter: ((String) -> Boolean)? = null,
         onProgress: (String) -> Unit
     ): InstallResult {
         targetDir.mkdirs()
-        val extracted = extractTarLoop(rawStream, compression, targetDir, onProgress)
+        val extracted = extractTarLoop(rawStream, compression, targetDir, entryFilter, onProgress)
         return InstallResult(
             ok = extracted > 0,
             message = if (extracted > 0) "extraídos $extracted archivos en ${targetDir.name}" else "archivo vacío o sin entradas",
@@ -278,7 +279,7 @@ object RootfsInstaller {
             targetDir.deleteRecursively()
         }
         targetDir.mkdirs()
-        val extracted = extractTarLoop(rawStream, compression, targetDir, onProgress)
+        val extracted = extractTarLoop(rawStream, compression, targetDir, null, onProgress)
         unwrapSingleRootSubdirIfNeeded(targetDir)
         ensureRootfsRuntimeFiles(targetDir)
         val hasShell = hasShellInDir(targetDir)
@@ -301,6 +302,7 @@ object RootfsInstaller {
         rawStream: InputStream,
         compression: Compression,
         targetDir: File,
+        entryFilter: ((String) -> Boolean)? = null,
         onProgress: (String) -> Unit
     ): Int {
         val canonicalRoot = targetDir.canonicalPath
@@ -360,6 +362,14 @@ object RootfsInstaller {
                 if (entryName.isEmpty() || entryName == ".") {
                     skipBytes(stream, size)
                     skipPadding(stream, size)
+                    continue
+                }
+
+                if (entryFilter != null && !entryFilter(entryName)) {
+                    if (size > 0L) {
+                        skipBytes(stream, size)
+                        skipPadding(stream, size)
+                    }
                     continue
                 }
 

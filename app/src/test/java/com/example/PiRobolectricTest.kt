@@ -805,4 +805,56 @@ class PiRobolectricTest {
         assertEquals(PiProvider.OLLAMA, vm.state.value.providerConfig.provider)
         assertEquals("smollm2:360m", vm.state.value.activeModel)
     }
+
+    @Test
+    fun localCpuEngine_parsesReleaseAndHfJson_and_viewModelSwitchesMode() {
+        val cpu = com.example.engine.PiLocalCpuEngine
+        val relJson = """
+            {
+              "tag_name": "b5000",
+              "assets": [
+                {"name":"llama-b5000-bin-ubuntu-vulkan-x64.tar.gz","size":90000000,"browser_download_url":"https://example.com/vulkan.tar.gz"},
+                {"name":"llama-b5000-bin-ubuntu-arm64.tar.gz","size":36700160,"browser_download_url":"https://example.com/arm64.tar.gz"},
+                {"name":"llama-b5000-bin-ubuntu-x64.tar.gz","size":42000000,"browser_download_url":"https://example.com/x64.tar.gz"}
+              ]
+            }
+        """.trimIndent()
+        val armPick = cpu.extractCpuAssetUrlFromReleaseJson(relJson, "arm64-v8a")
+        assertNotNull(armPick)
+        assertEquals("https://example.com/arm64.tar.gz", armPick!!.first)
+
+        val x64Pick = cpu.extractCpuAssetUrlFromReleaseJson(relJson, "x86_64")
+        assertEquals("https://example.com/x64.tar.gz", x64Pick?.first)
+
+        val hfSearchJson = """
+            [
+              {"id":"Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF","downloads":54321},
+              {"id":"invalid"}
+            ]
+        """.trimIndent()
+        val hits = cpu.parseHfSearchModelsJson(hfSearchJson)
+        assertEquals(1, hits.size)
+        assertEquals("Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF", hits[0].first)
+
+        val treeJson = """
+            [
+              {"type":"file","path":"README.md","size":1200},
+              {"type":"file","path":"model-Q8_0.gguf","size":1600000000},
+              {"type":"file","path":"model-Q4_K_M.gguf","size":950000000},
+              {"type":"file","path":"split-00001-of-00002.gguf","size":500000000}
+            ]
+        """.trimIndent()
+        val pickedFile = cpu.pickBestGgufFilenameFromTreeJson(treeJson)
+        assertEquals("model-Q4_K_M.gguf", pickedFile?.first)
+
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = PiViewModel(app)
+        vm.setLocalEngineMode("ollama")
+        assertEquals("ollama", vm.state.value.localEngineMode)
+        vm.setLocalEngineMode("cpu_lite")
+        assertEquals("cpu_lite", vm.state.value.localEngineMode)
+
+        vm.searchLocalCpuCatalog("smollm", category = "ligero")
+        assertTrue(vm.state.value.localCpuCatalogModels.any { it.id == "smollm2-360m" })
+    }
 }

@@ -66,6 +66,7 @@ fun LinuxEnvScreen(
     onSelfCheckProot: () -> Unit,
     onOpenOllamaManager: () -> Unit = {},
     onInstallOllama: () -> Unit = {},
+    onInstallLocalCpu: () -> Unit = {},
     onCopy: (String, String) -> Unit
 ) {
     val palette = PiTheme.palette
@@ -359,32 +360,43 @@ fun LinuxEnvScreen(
             }
         }
 
-        // Ollama local (descarga del binario y gestión de modelos)
-        EnvCard("▸ ollama local (modelos llm en dispositivo)") {
+        // IA local ligera (solo-CPU ~35 MB o Ollama sin CUDA)
+        EnvCard("▸ ia local en dispositivo (motor cpu ~35 MB / ollama)") {
             DiagRow(
-                "Binario Ollama",
+                "Motor CPU (llama.cpp)",
                 when {
-                    state.ollamaInstallBusy -> "⟳ descargando…"
-                    state.ollamaInstalled -> "✔ instalado${if (state.ollamaCliVersion.isNotBlank()) " (${state.ollamaCliVersion})" else ""}"
-                    else -> "○ sin instalar"
+                    state.localCpuInstallBusy -> "⟳ descargando…"
+                    state.localCpuServerAlive -> "● activo :11435 (${state.localCpuGgufModels.size} GGUF)"
+                    state.localCpuInstalled -> "✔ listo (${state.localCpuGgufModels.size} GGUF)"
+                    else -> "○ sin instalar (~35 MB)"
                 },
                 when {
-                    state.ollamaInstallBusy -> palette.accents.amber
-                    state.ollamaInstalled -> palette.accents.green
+                    state.localCpuInstallBusy -> palette.accents.amber
+                    state.localCpuServerAlive || state.localCpuInstalled -> palette.accents.green
                     else -> palette.dim
                 }
             )
             DiagRow(
-                "Servidor (${state.ollamaHostUrl})",
-                if (state.ollamaServerAlive) "● activo (${state.ollamaLocalModels.size} modelos)" else "○ apagado",
-                if (state.ollamaServerAlive) palette.accents.green else palette.dim
+                "Ollama (sin CUDA)",
+                when {
+                    state.ollamaInstallBusy -> "⟳ descargando…"
+                    state.ollamaServerAlive -> "● activo :11434 (${state.ollamaLocalModels.size} modelos)"
+                    state.ollamaInstalled -> "✔ instalado${if (state.ollamaCliVersion.isNotBlank()) " (${state.ollamaCliVersion})" else ""}"
+                    else -> "○ opcional (~150 MB en disco)"
+                },
+                when {
+                    state.ollamaInstallBusy -> palette.accents.amber
+                    state.ollamaServerAlive || state.ollamaInstalled -> palette.accents.green
+                    else -> palette.dim
+                }
             )
-            if (state.ollamaStatusText.isNotBlank()) {
+            val statusMsg = state.localCpuStatusText.ifBlank { state.ollamaStatusText }
+            if (statusMsg.isNotBlank()) {
                 Text(
-                    text = state.ollamaStatusText,
+                    text = statusMsg,
                     fontFamily = JetBrainsMonoFamily,
                     fontSize = 10.5.sp,
-                    color = if (state.ollamaStatusText.startsWith("✖")) palette.accents.red else palette.accents.cyan
+                    color = if (statusMsg.startsWith("✖")) palette.accents.red else palette.accents.cyan
                 )
             }
             FlowRow(
@@ -393,18 +405,30 @@ fun LinuxEnvScreen(
             ) {
                 PiActionChip(
                     label = when {
+                        state.localCpuInstallBusy -> "descargando motor…"
+                        state.localCpuInstalled -> "↻ actualizar CPU (~35 MB)"
+                        else -> "⚡ motor CPU (~35 MB)"
+                    },
+                    fg = if (state.localCpuInstalled) palette.pri else palette.bg0,
+                    bg = if (state.localCpuInstalled) palette.pri.copy(alpha = 0.12f) else palette.pri,
+                    border = palette.pri,
+                    tag = "env_install_cpu_lite_btn",
+                    onClick = { if (!state.localCpuInstallBusy) onInstallLocalCpu() }
+                )
+                PiActionChip(
+                    label = when {
                         state.ollamaInstallBusy -> "descargando ollama…"
                         state.ollamaInstalled -> "↻ actualizar ollama"
-                        else -> "⬇ descargar ollama"
+                        else -> "🦙 ollama (sin CUDA)"
                     },
-                    fg = if (state.ollamaInstalled) palette.pri else palette.bg0,
-                    bg = if (state.ollamaInstalled) palette.pri.copy(alpha = 0.12f) else palette.pri,
-                    border = palette.pri,
+                    fg = palette.dim,
+                    bg = palette.bg1,
+                    border = palette.border,
                     tag = "env_download_ollama_btn",
                     onClick = { if (!state.ollamaInstallBusy) onInstallOllama() }
                 )
                 PiActionChip(
-                    label = "🦙 buscar / gestionar modelos (${state.ollamaLocalModels.size})",
+                    label = "⌕ buscar / gestionar modelos (${state.localCpuGgufModels.size + state.ollamaLocalModels.size})",
                     fg = palette.accents.cyan,
                     bg = palette.accents.cyan.copy(alpha = 0.12f),
                     border = palette.accents.cyan.copy(alpha = 0.5f),
@@ -413,7 +437,7 @@ fun LinuxEnvScreen(
                 )
             }
             Text(
-                text = "Descarga el binario oficial Linux (${diag?.primaryAbi ?: "arm64"}) en /usr/local/bin/ollama, arranca `ollama serve` en :11434 y te deja buscar, descargar y activar modelos al instante.",
+                text = "Recomendado: «motor CPU (~35 MB)» instala llama-server (${diag?.primaryAbi ?: "arm64"}) evitando 1.7 GB de librerías GPU/CUDA; Ollama también omite archivos CUDA al extraerse en streaming.",
                 fontFamily = JetBrainsMonoFamily,
                 fontSize = 10.sp,
                 lineHeight = 14.5.sp,

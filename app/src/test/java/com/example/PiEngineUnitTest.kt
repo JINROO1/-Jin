@@ -539,4 +539,28 @@ class PiEngineUnitTest {
         assertTrue(parsed[0].isRemoteSearchHit)
         assertEquals("gemma3:1b", parsed[1].name)
     }
+
+    @Test
+    fun localCpuEngine_and_ollamaCpuFiltering() {
+        val mgr = com.example.engine.PiOllamaManager
+        assertTrue(mgr.shouldIncludeOllamaCpuEntry("bin/ollama"))
+        assertTrue(mgr.shouldIncludeOllamaCpuEntry("lib/ollama/libggml-cpu-haswell.so"))
+        assertFalse(mgr.shouldIncludeOllamaCpuEntry("lib/ollama/cuda_v12/libcublas.so"))
+        assertFalse(mgr.shouldIncludeOllamaCpuEntry("lib/ollama/libggml-cuda.so"))
+        assertFalse(mgr.shouldIncludeOllamaCpuEntry("lib/ollama/rocm/libhipblas.so"))
+        assertFalse(mgr.shouldIncludeOllamaCpuEntry("lib/ollama/libggml-vulkan.so"))
+
+        val cpu = com.example.engine.PiLocalCpuEngine
+        assertTrue(cpu.shouldIncludeLlamaCpuEntry("build/bin/llama-server"))
+        assertTrue(cpu.shouldIncludeLlamaCpuEntry("build/bin/libllama.so"))
+        assertFalse(cpu.shouldIncludeLlamaCpuEntry("build/bin/llama-bench"))
+
+        assertEquals("qwen2.5-1.5b-q4_k_m.gguf", cpu.sanitizeGgufFilename("Qwen/qwen2.5-1.5b-q4_k_m.gguf?download=true"))
+        assertEquals("test_model.gguf", cpu.sanitizeGgufFilename("test model"))
+        assertNull(cpu.sanitizeGgufFilename(".."))
+
+        val light = cpu.filterCuratedGguf("", category = "ligero")
+        assertTrue(light.any { it.id == "smollm2-360m" })
+        assertTrue(cpu.filterCuratedGguf("qwen", category = "código").isNotEmpty())
+    }
 }

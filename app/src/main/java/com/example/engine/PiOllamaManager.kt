@@ -301,6 +301,23 @@ object PiOllamaManager {
         "https://github.com/ollama/ollama/releases/latest/download/ollama-linux-$arch.tgz"
     )
 
+    /**
+     * Filtra los blobs pesados de GPU (CUDA, ROCm, Vulkan, JetPack) al extraer el tarball de Ollama,
+     * dejando únicamente el binario `ollama` y las librerías de CPU para Android ARM64/x86_64.
+     */
+    fun shouldIncludeOllamaCpuEntry(entryPath: String): Boolean {
+        val norm = entryPath.lowercase().removePrefix("./").trimStart('/')
+        if (norm.isEmpty()) return false
+        val gpuMarkers = listOf(
+            "cuda_", "/cuda", "libcublas", "libcudnn", "libcudart",
+            "libnccl", "libnvrtc", "libcusparse", "libcurand", "libcusolver",
+            "rocm", "libhip", "libhsa", "amdgpu",
+            "vulkan", "libggml-cuda", "libggml-hip", "libggml-sycl", "libggml-vulkan",
+            "jetpack"
+        )
+        return gpuMarkers.none { marker -> norm.contains(marker) }
+    }
+
     fun filterCatalog(
         query: String,
         category: String = "todos",
@@ -593,13 +610,11 @@ object PiOllamaManager {
                 IllegalStateException("Ollama local requiere ABI arm64-v8a o x86_64 (detectada: ${diag.primaryAbi}). Puedes conectar una URL remota en Endpoint.")
             )
 
-        val tempPkg = File(context.cacheDir, "ollama_${arch}_pkg.tmp")
         val usrLocal = File(diag.rootfsDir, "usr/local").apply { mkdirs() }
-        var downloadedUrl = ""
 
         try {
             val urls = ollamaDownloadUrlsForArch(arch)
-            var downloadOk = false
+            var extractOk = false
             var lastFailure = ""
 
             for (url in urls) {
@@ -618,56 +633,58 @@ object PiOllamaManager {
                         continue
                     }
                     val totalBytes = conn.contentLengthLong
-                    conn.inputStream.use { input ->
-                        FileOutputStream(tempPkg).use { out ->
-                            val buf = ByteArray(32 * 1024)
-                            var readTotal = 0L
-                            var lastReport = 0L
-                            while (true) {
-                                val n = input.read(buf)
-                                if (n <= 0) break
-                                out.write(buf, 0, n)
-                                readTotal += n
-                                val now = System.currentTimeMillis()
-                                if (now - lastReport >= 350L || readTotal == totalBytes) {
-                                    lastReport = now
-                                    if (totalBytes > 0L) {
-                                        val pct = ((readTotal * 100L) / totalBytes).toInt().coerceIn(0, 100)
-                                        onProgress("descargando ollama ($arch · $pct% · ${readTotal / (1024 * 1024)}/${totalBytes / (1024 * 1024)} MB)…")
-                                    } else {
-                                        onProgress("descargando ollama ($arch · ${readTotal / (1024 * 1024)} MB)…")
+                    val extractRes = conn.inputStream.use { raw ->
+                        var readTotal = 0L
+                        var lastReport = 0L
+                        val counting = object : java.io.FilterInputStream(raw) {
+                            override fun read(): Int {
+                                val b = super.read()
+                                if (b >= 0) readTotal++
+                                return b
+                            }
+                            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                                val n = super.read(b, off, len)
+                                if (n > 0) {
+                                    readTotal += n
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastReport >= 350L || readTotal == totalBytes) {
+                                        lastReport = now
+                                        if (totalBytes > 0L) {
+                                            val pct = ((readTotal * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                                            onProgress("streaming CPU sin CUDA ($arch · $pct% · ${readTotal / (1024 * 1024)}/${totalBytes / (1024 * 1024)} MB)…")
+                                        } else {
+                                            onProgress("streaming CPU sin CUDA ($arch · ${readTotal / (1024 * 1024)} MB)…")
+                                        }
                                     }
                                 }
+                                return n
                             }
                         }
+                        val bis = BufferedInputStream(counting, 64 * 1024)
+                        val compression = RootfsInstaller.detectCompression(bis, url)
+                        RootfsInstaller.extractOverlayTarStream(
+                            rawStream = bis,
+                            compression = compression,
+                            targetDir = usrLocal,
+                            entryFilter = ::shouldIncludeOllamaCpuEntry,
+                            onProgress = onProgress
+                        )
                     }
                     conn.disconnect()
-                    if (tempPkg.length() > 1024 * 1024) {
-                        downloadedUrl = url
-                        downloadOk = true
+                    if (extractRes.ok) {
+                        extractOk = true
                         break
                     } else {
-                        lastFailure = "archivo demasiado pequeño (${tempPkg.length()} B)"
+                        lastFailure = extractRes.message
                     }
                 } catch (e: Exception) {
                     lastFailure = e.message ?: e.javaClass.simpleName
                 }
             }
 
-            if (!downloadOk) {
+            if (!extractOk) {
                 return@withContext Result.failure(
-                    IllegalStateException("No se pudo descargar Ollama ($arch): $lastFailure")
-                )
-            }
-
-            onProgress("extrayendo ollama en /usr/local ($arch)…")
-            val extractRes = BufferedInputStream(tempPkg.inputStream(), 64 * 1024).use { bis ->
-                val compression = RootfsInstaller.detectCompression(bis, downloadedUrl)
-                RootfsInstaller.extractOverlayTarStream(bis, compression, usrLocal, onProgress)
-            }
-            if (!extractRes.ok) {
-                return@withContext Result.failure(
-                    IllegalStateException("Error extrayendo Ollama: ${extractRes.message}")
+                    IllegalStateException("No se pudo instalar Ollama ($arch): $lastFailure")
                 )
             }
 
@@ -724,8 +741,6 @@ object PiOllamaManager {
             )
         } catch (e: Exception) {
             Result.failure(e)
-        } finally {
-            tempPkg.delete()
         }
     }
 

@@ -15,6 +15,8 @@ import com.example.engine.ExtUiOps
 import com.example.engine.LinuxBackend
 import com.example.engine.LinuxDistro
 import com.example.engine.LinuxEnvDiagnostics
+import com.example.engine.LlamaCpuCatalogItem
+import com.example.engine.LocalGgufModel
 import com.example.engine.McpToolDef
 import com.example.engine.OllamaCatalogModel
 import com.example.engine.OllamaLocalModel
@@ -40,6 +42,7 @@ import com.example.engine.PiExtensionItem
 import com.example.engine.PiExtensionStore
 import com.example.engine.PiFxSettings
 import com.example.engine.PiKeyStore
+import com.example.engine.PiLocalCpuEngine
 import com.example.engine.PiMcpClient
 import com.example.engine.PiMode
 import com.example.engine.PiNativeBridge
@@ -229,6 +232,12 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                 exchanges = loadedSession?.messages?.count { m -> m.role == "assistant" } ?: 0,
                 ollamaHostUrl = if (savedProvider.provider == PiProvider.OLLAMA) PiOllamaManager.deriveHostUrl(savedProvider.baseUrl) else PiOllamaManager.DEFAULT_HOST_URL,
                 ollamaInstalled = PiOllamaManager.findBinaryInRootfs(diag) != null,
+                localCpuInstalled = PiLocalCpuEngine.findServerBinaryInRootfs(diag) != null,
+                localCpuGgufModels = PiLocalCpuEngine.listLocalGgufModels(diag),
+                localEngineMode = if (
+                    PiOllamaManager.findBinaryInRootfs(diag) != null &&
+                    PiLocalCpuEngine.findServerBinaryInRootfs(diag) == null
+                ) "ollama" else "cpu_lite",
                 entries = seedEntries
             )
         }
@@ -277,7 +286,10 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        if (savedProvider.provider == PiProvider.OLLAMA || PiOllamaManager.findBinaryInRootfs(diag) != null) {
+        if (savedProvider.provider == PiProvider.OLLAMA ||
+            PiOllamaManager.findBinaryInRootfs(diag) != null ||
+            PiLocalCpuEngine.findServerBinaryInRootfs(diag) != null
+        ) {
             refreshOllamaStatus(silent = true)
         }
 
@@ -293,6 +305,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         PiBackgroundService.setStopListener(null)
         agentClient.cancelActiveCall()
         PiOllamaManager.cancelActivePull()
+        PiLocalCpuEngine.cancelActiveGgufDownload()
         PiBansosExtension.stopManagedDaemon()
         ptyObserverJob?.cancel()
         ptySessions.values.forEach { it.stop() }
@@ -303,7 +316,9 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     private fun syncBgServiceIdle() {
         val anyPtyRunning = ptySessions.values.any { it.state.value.running }
         val st = _state.value
-        if (!st.busy && !st.rootfsBusy && !st.bansosInstallBusy && !st.ollamaInstallBusy && st.ollamaPullingModel == null && !anyPtyRunning) {
+        if (!st.busy && !st.rootfsBusy && !st.bansosInstallBusy && !st.ollamaInstallBusy && !st.localCpuInstallBusy &&
+            st.ollamaPullingModel == null && st.localCpuDownloadingName == null && !anyPtyRunning
+        ) {
             PiBackgroundService.stop(getApplication())
         }
     }
@@ -1641,7 +1656,13 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         val target = model.trim()
         if (target.isEmpty()) return
         if (_state.value.providerConfig.provider == PiProvider.OLLAMA) {
-            useOllamaModel(target, closeDialogs = true)
+            val isGguf = target.endsWith(".gguf", ignoreCase = true) ||
+                _state.value.localCpuGgufModels.any { it.filename == target }
+            if (isGguf) {
+                useLocalCpuGgufModel(target, closeDialogs = true)
+            } else {
+                useOllamaModel(target, closeDialogs = true)
+            }
             return
         }
         if (isBansosProviderActive()) {
@@ -1784,9 +1805,10 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             if (!silent) _state.update { it.copy(ollamaBusy = true) }
             val snap = PiOllamaManager.probeSnapshot(diag, plan, host)
+            val cpuSnap = PiLocalCpuEngine.probeSnapshot(diag)
             _state.update { st ->
                 val ollamaSelected = st.providerConfig.provider == PiProvider.OLLAMA
-                val localNames = snap.localModels.map { it.name }.distinct()
+                val localNames = (snap.localModels.map { it.name } + cpuSnap.ggufModels.map { it.filename }).distinct()
                 st.copy(
                     ollamaBusy = false,
                     ollamaInstalled = snap.installed,
@@ -1796,6 +1818,17 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                     ollamaLocalModels = snap.localModels,
                     ollamaRunningModels = snap.runningModels,
                     ollamaLogs = PiOllamaManager.recentLogs(),
+                    localCpuInstalled = cpuSnap.installed,
+                    localCpuServerAlive = cpuSnap.serverAlive,
+                    localCpuActiveModel = cpuSnap.activeModel,
+                    localCpuGgufModels = cpuSnap.ggufModels,
+                    localCpuLogs = PiLocalCpuEngine.recentLogs(),
+                    localCpuStatusText = when {
+                        cpuSnap.serverAlive -> "llama-server activo (${cpuSnap.activeModel.ifBlank { "listo" }}) · :11435"
+                        cpuSnap.installed -> "llama.cpp CPU listo · ${cpuSnap.ggufModels.size} modelos .gguf"
+                        diag.rootfsInstalled -> "motor ligero CPU (~35 MB) listo para descargar"
+                        else -> "instala Linux en «entorno» para usar el motor CPU ligero"
+                    },
                     extProviderModels = if (ollamaSelected && localNames.isNotEmpty()) localNames else st.extProviderModels,
                     ollamaStatusText = when {
                         snap.serverAlive -> "servidor activo en ${snap.hostUrl} · ${snap.localModels.size} modelos locales"
@@ -2159,6 +2192,297 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------
+    // Motor local ligero solo-CPU (llama.cpp ~35 MB + GGUF)
+    // ---------------------------------------------------------
+
+    fun setLocalEngineMode(mode: String) {
+        val clean = if (mode == "ollama") "ollama" else "cpu_lite"
+        _state.update { it.copy(localEngineMode = clean) }
+        PiSoundSynth.tick()
+    }
+
+    fun installLocalCpuEngine() {
+        if (_state.value.localCpuInstallBusy) return
+        val distro = _state.value.distro
+        val diag = inspectCurrentEnv(distro)
+        rebuildLaunchPlan(distro = distro, diag = diag)
+        val plan = _state.value.launchPlan
+        if (!diag.rootfsInstalled || plan == null) {
+            _state.update {
+                it.copy(
+                    localCpuStatusText = "requiere entorno Linux (${distro.label}) instalado",
+                    ollamaDialogOpen = false,
+                    providerDialogOpen = false
+                )
+            }
+            selectTab(PiTab.ENTORNO)
+            PiSoundSynth.err()
+            showToast("instala primero Linux (${distro.label}) en «entorno»", "⚠", isWarning = true)
+            return
+        }
+
+        viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    localEngineMode = "cpu_lite",
+                    localCpuInstallBusy = true,
+                    localCpuStatusText = "descargando motor ligero CPU (${diag.primaryAbi})…"
+                )
+            }
+            PiBackgroundService.updateStatus(getApplication(), "Descargando llama.cpp CPU…")
+            try {
+                val res = PiLocalCpuEngine.installLlamaCppCpu(
+                    context = getApplication(),
+                    distro = distro,
+                    diag = diag,
+                    launchPlan = plan,
+                    onProgress = { msg ->
+                        _state.update { it.copy(localCpuStatusText = msg) }
+                    }
+                )
+                val updatedDiag = inspectCurrentEnv(distro)
+                rebuildLaunchPlan(distro = distro, diag = updatedDiag)
+                if (res.isSuccess) {
+                    val msg = res.getOrThrow()
+                    PiSoundSynth.chime()
+                    showToast("Motor ligero CPU (~35 MB) listo", "⚡")
+                    appendEntry(TermEntry.SysMsg(uid(), "⚡ $msg"))
+                    _state.update {
+                        it.copy(
+                            localCpuInstallBusy = false,
+                            localCpuInstalled = true,
+                            localCpuStatusText = msg,
+                            localCpuLogs = PiLocalCpuEngine.recentLogs()
+                        )
+                    }
+                    refreshOllamaStatus(silent = true)
+                } else {
+                    val err = res.exceptionOrNull()?.message ?: "error instalando motor CPU"
+                    PiSoundSynth.err()
+                    showToast(err.take(90), "✖", isError = true)
+                    _state.update {
+                        it.copy(
+                            localCpuInstallBusy = false,
+                            localCpuStatusText = "✖ $err",
+                            localCpuLogs = PiLocalCpuEngine.recentLogs()
+                        )
+                    }
+                }
+            } finally {
+                _state.update { it.copy(localCpuInstallBusy = false) }
+                syncBgServiceIdle()
+            }
+        }
+    }
+
+    fun stopLocalCpuServer() {
+        val plan = _state.value.launchPlan
+        viewModelScope.launch {
+            PiLocalCpuEngine.stopServer(plan)
+            _state.update {
+                it.copy(
+                    localCpuServerAlive = false,
+                    localCpuActiveModel = "",
+                    localCpuStatusText = "llama-server detenido",
+                    localCpuLogs = PiLocalCpuEngine.recentLogs()
+                )
+            }
+            PiSoundSynth.tick()
+            showToast("llama-server detenido", "■")
+        }
+    }
+
+    fun searchLocalCpuCatalog(query: String, category: String = _state.value.localCpuCategory) {
+        val instant = PiLocalCpuEngine.filterCuratedGguf(query, category)
+        _state.update {
+            it.copy(
+                localCpuSearchQuery = query,
+                localCpuCategory = category,
+                localCpuCatalogModels = instant,
+                localCpuSearching = query.trim().length >= 2
+            )
+        }
+        if (query.trim().length < 2) return
+        viewModelScope.launch {
+            val merged = PiLocalCpuEngine.searchHuggingFaceGguf(query, category)
+            if (_state.value.localCpuSearchQuery == query && _state.value.localCpuCategory == category) {
+                _state.update { it.copy(localCpuCatalogModels = merged, localCpuSearching = false) }
+            }
+        }
+    }
+
+    fun downloadGgufModel(url: String, preferredFilename: String = "", autoUseWhenDone: Boolean = false) {
+        if (_state.value.localCpuDownloadingName != null) {
+            showToast("ya hay una descarga GGUF activa (${_state.value.localCpuDownloadingName})", "⚠", isWarning = true)
+            return
+        }
+        val cleanName = PiLocalCpuEngine.sanitizeGgufFilename(
+            preferredFilename.ifBlank { url.trim().substringAfterLast('/') }
+        )
+        if (cleanName == null || (!url.trim().startsWith("https://") && !url.trim().startsWith("http://"))) {
+            PiSoundSynth.err()
+            showToast("URL o nombre de archivo .gguf inválido", "⚠", isWarning = true)
+            return
+        }
+        val diag = _state.value.envDiagnostics ?: inspectCurrentEnv(_state.value.distro)
+        if (!diag.rootfsInstalled) {
+            showToast("instala primero Linux en «entorno»", "⚠", isWarning = true)
+            return
+        }
+
+        viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    localCpuDownloadingName = cleanName,
+                    localCpuDownloadStatus = "conectando con Hugging Face…",
+                    localCpuDownloadPercent = null
+                )
+            }
+            PiBackgroundService.updateStatus(getApplication(), "Descargando $cleanName…")
+            try {
+                val res = PiLocalCpuEngine.downloadGgufModel(diag, url, cleanName) { status, pct ->
+                    _state.update {
+                        it.copy(
+                            localCpuDownloadStatus = status,
+                            localCpuDownloadPercent = pct
+                        )
+                    }
+                }
+                if (res.isSuccess) {
+                    val model = res.getOrThrow()
+                    val ggufs = PiLocalCpuEngine.listLocalGgufModels(diag)
+                    _state.update {
+                        it.copy(
+                            localCpuGgufModels = ggufs,
+                            localCpuDownloadingName = null,
+                            localCpuDownloadStatus = "",
+                            localCpuDownloadPercent = null,
+                            localCpuStatusText = "✔ ${model.filename} listo (${PiOllamaManager.formatSizeBytes(model.sizeBytes)})"
+                        )
+                    }
+                    PiSoundSynth.chime()
+                    showToast("${model.filename} descargado", "✔")
+                    if (autoUseWhenDone) {
+                        useLocalCpuGgufModel(model.filename, closeDialogs = false)
+                    }
+                } else {
+                    val err = res.exceptionOrNull()?.message ?: "error descargando GGUF"
+                    PiSoundSynth.err()
+                    showToast(err.take(90), "✖", isError = true)
+                    _state.update {
+                        it.copy(
+                            localCpuDownloadingName = null,
+                            localCpuDownloadStatus = "",
+                            localCpuDownloadPercent = null,
+                            localCpuStatusText = "✖ $err"
+                        )
+                    }
+                }
+            } finally {
+                _state.update { it.copy(localCpuDownloadingName = null, localCpuDownloadPercent = null) }
+                syncBgServiceIdle()
+            }
+        }
+    }
+
+    fun cancelGgufDownload() {
+        if (PiLocalCpuEngine.cancelActiveGgufDownload()) {
+            _state.update {
+                it.copy(
+                    localCpuDownloadingName = null,
+                    localCpuDownloadStatus = "",
+                    localCpuDownloadPercent = null,
+                    localCpuStatusText = "descarga GGUF cancelada"
+                )
+            }
+            PiSoundSynth.tick()
+            showToast("descarga cancelada", "⏹")
+        }
+    }
+
+    fun deleteGgufModel(filename: String) {
+        val diag = _state.value.envDiagnostics ?: inspectCurrentEnv(_state.value.distro)
+        val res = PiLocalCpuEngine.deleteLocalGgufModel(diag, filename)
+        val ggufs = PiLocalCpuEngine.listLocalGgufModels(diag)
+        _state.update {
+            it.copy(
+                localCpuGgufModels = ggufs,
+                localCpuStatusText = res.getOrElse { e -> "✖ ${e.message}" }
+            )
+        }
+        if (res.isSuccess) {
+            PiSoundSynth.ok()
+            showToast("eliminado: $filename", "⌫")
+        } else {
+            PiSoundSynth.err()
+            showToast(res.exceptionOrNull()?.message ?: "error eliminando modelo", "✖", isError = true)
+        }
+    }
+
+    fun useLocalCpuGgufModel(filename: String, closeDialogs: Boolean = true) {
+        val cleanName = PiLocalCpuEngine.sanitizeGgufFilename(filename) ?: return
+        val diag = _state.value.envDiagnostics ?: inspectCurrentEnv(_state.value.distro)
+        val plan = _state.value.launchPlan
+        if (!diag.rootfsInstalled || plan == null) {
+            showToast("instala primero Linux en «entorno»", "⚠", isWarning = true)
+            return
+        }
+        if (PiLocalCpuEngine.findServerBinaryInRootfs(diag) == null) {
+            showToast("pulsa «descargar motor CPU (~35 MB)» primero", "⚠", isWarning = true)
+            return
+        }
+
+        val prev = _state.value.providerConfig
+        val endpoint = PiOllamaManager.chatCompletionsUrl(PiLocalCpuEngine.DEFAULT_HOST_URL)
+        val updated = prev.copy(
+            provider = PiProvider.OLLAMA,
+            model = cleanName,
+            baseUrl = endpoint
+        )
+        keyStore.saveProviderConfig(updated)
+        val pool = (_state.value.localCpuGgufModels.map { it.filename } + _state.value.ollamaLocalModels.map { it.name } + cleanName).distinct()
+        val idx = pool.indexOf(cleanName).coerceAtLeast(0)
+
+        _state.update {
+            it.copy(
+                providerConfig = updated,
+                providerKeyReady = true,
+                extProviderModels = pool,
+                modelIndex = idx,
+                localEngineMode = "cpu_lite",
+                localCpuActiveModel = cleanName,
+                ollamaDialogOpen = if (closeDialogs) false else it.ollamaDialogOpen,
+                modelPickerOpen = if (closeDialogs) false else it.modelPickerOpen,
+                providerDialogOpen = if (closeDialogs) false else it.providerDialogOpen,
+                localCpuStatusText = "iniciando llama-server con $cleanName…"
+            )
+        }
+
+        viewModelScope.launch {
+            val ok = PiLocalCpuEngine.startServerWithModel(diag, plan, cleanName)
+            _state.update {
+                it.copy(
+                    localCpuServerAlive = ok,
+                    localCpuActiveModel = if (ok) cleanName else "",
+                    localCpuLogs = PiLocalCpuEngine.recentLogs(),
+                    localCpuStatusText = if (ok) {
+                        "✔ motor CPU activo (:11435) · $cleanName"
+                    } else {
+                        "✖ llama-server no respondió (revisa logs)"
+                    }
+                )
+            }
+            if (ok) {
+                PiSoundSynth.chime()
+                showToast("listo en solo-CPU: $cleanName", "⚡")
+            } else {
+                PiSoundSynth.err()
+                showToast("llama-server no respondió — revisa logs", "⚠", isWarning = true)
             }
         }
     }
@@ -3082,6 +3406,11 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                 val rest = parts.getOrNull(1).orEmpty().trim()
                 when (sub) {
                     "", "ui", "open" -> setOllamaDialogOpen(true)
+                    "lite", "cpu" -> {
+                        setLocalEngineMode("cpu_lite")
+                        setOllamaDialogOpen(true)
+                        if (rest == "install" || rest == "download") installLocalCpuEngine()
+                    }
                     "install", "download" -> installOllama()
                     "start" -> startOllamaServer()
                     "stop" -> stopOllamaServer()
@@ -3096,8 +3425,11 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                         refreshOllamaStatus(silent = false)
                         val names = _state.value.ollamaLocalModels.joinToString("\n") {
                             "• ${it.name} (${PiOllamaManager.formatSizeBytes(it.sizeBytes)})"
-                        }.ifBlank { "(sin modelos descargados o servidor apagado)" }
-                        appendEntry(TermEntry.SysMsg(uid(), "🦙 Modelos Ollama (${_state.value.ollamaHostUrl}):\n$names"))
+                        }.ifBlank { "(sin modelos Ollama descargados)" }
+                        val ggufs = _state.value.localCpuGgufModels.joinToString("\n") {
+                            "• ${it.filename} (${PiOllamaManager.formatSizeBytes(it.sizeBytes)})"
+                        }.ifBlank { "(sin modelos GGUF)" }
+                        appendEntry(TermEntry.SysMsg(uid(), "⚡ Modelos GGUF (CPU ligero :11435):\n$ggufs\n\n🦙 Modelos Ollama (${_state.value.ollamaHostUrl}):\n$names"))
                     }
                     else -> {
                         setOllamaDialogOpen(true)
@@ -3616,8 +3948,8 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             PaletteAction("open_provider", "⚙", "Configurar proveedor / API key", "byok") { setProviderDialogOpen(true) },
             PaletteAction(
                 "open_ollama",
-                "🦙",
-                if (_state.value.ollamaInstalled) "Ollama · gestionar/descargar modelos" else "Descargar e instalar Ollama local",
+                "⚡",
+                "IA local: motor CPU ligero (~35 MB) / Ollama",
                 "/ollama"
             ) { setOllamaDialogOpen(true) },
             PaletteAction("open_sessions", "◫", "Sesiones & importar carpeta", "multi") { setSessionsDialogOpen(true) },

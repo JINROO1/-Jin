@@ -69,6 +69,14 @@ fun OllamaManagerDialog(
     onCancelPull: () -> Unit,
     onDeleteModel: (String) -> Unit,
     onUseModel: (String) -> Unit,
+    onSelectEngineMode: (String) -> Unit = {},
+    onInstallLocalCpu: () -> Unit = {},
+    onStopLocalCpuServer: () -> Unit = {},
+    onSearchLocalCpuCatalog: (query: String, category: String) -> Unit = { _, _ -> },
+    onDownloadGguf: (url: String, filename: String, autoUse: Boolean) -> Unit = { _, _, _ -> },
+    onCancelGgufDownload: () -> Unit = {},
+    onDeleteGguf: (String) -> Unit = {},
+    onUseGguf: (String) -> Unit = {},
     onOpenLinuxEnv: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -111,7 +119,7 @@ fun OllamaManagerDialog(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    text = "🦙 gestor Ollama · modelos locales",
+                    text = "⚡ IA local · modelos en dispositivo",
                     fontFamily = JetBrainsMonoFamily,
                     fontWeight = FontWeight.Bold,
                     fontSize = 14.sp,
@@ -120,9 +128,10 @@ fun OllamaManagerDialog(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
+                val anyAlive = state.localCpuServerAlive || state.ollamaServerAlive
                 StatusBadge(
-                    text = if (state.ollamaServerAlive) "ON" else "OFF",
-                    kind = if (state.ollamaServerAlive) BadgeKind.OK else BadgeKind.RUN
+                    text = if (anyAlive) "ON" else "OFF",
+                    kind = if (anyAlive) BadgeKind.OK else BadgeKind.RUN
                 )
                 Box(
                     modifier = Modifier
@@ -145,6 +154,65 @@ fun OllamaManagerDialog(
                 }
             }
 
+            // Selector de motor local: CPU ligero (~35 MB) vs Ollama (streaming sin CUDA)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val modes = listOf(
+                    Triple("cpu_lite", "⚡ Ligero CPU (~35 MB)", "recomendado · sin CUDA"),
+                    Triple("ollama", "🦙 Ollama (sin CUDA)", "streaming (~150 MB)")
+                )
+                modes.forEach { (id, title, sub) ->
+                    val sel = state.localEngineMode == id
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (sel) palette.pri.copy(alpha = 0.16f) else palette.bg1)
+                            .border(1.dp, if (sel) palette.pri else palette.border, RoundedCornerShape(10.dp))
+                            .clickable { onSelectEngineMode(id) }
+                            .testTag("engine_mode_$id")
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = title,
+                            fontFamily = JetBrainsMonoFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp,
+                            color = if (sel) palette.priBright else palette.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = sub,
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 9.5.sp,
+                            color = if (sel) palette.accents.green else palette.dim,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+
+            if (state.localEngineMode != "ollama") {
+                LocalCpuManagerSection(
+                    state = state,
+                    rootfsInstalled = rootfsInstalled,
+                    onInstallLocalCpu = onInstallLocalCpu,
+                    onStopServer = onStopLocalCpuServer,
+                    onRefresh = onRefresh,
+                    onSearchCatalog = onSearchLocalCpuCatalog,
+                    onDownloadGguf = onDownloadGguf,
+                    onCancelDownload = onCancelGgufDownload,
+                    onDeleteGguf = onDeleteGguf,
+                    onUseGguf = onUseGguf,
+                    onOpenLinuxEnv = onOpenLinuxEnv,
+                    onDismiss = onDismiss
+                )
+            } else {
             // Tarjeta de instalación y servidor Ollama
             val statusColor = when {
                 state.ollamaInstallBusy -> palette.accents.amber
@@ -265,9 +333,9 @@ fun OllamaManagerDialog(
                 ) {
                     SmallActionBtn(
                         label = when {
-                            state.ollamaInstallBusy -> "⏳ descargando ollama…"
+                            state.ollamaInstallBusy -> "⏳ descargando sin CUDA…"
                             state.ollamaInstalled -> "↻ actualizar ollama"
-                            rootfsInstalled -> "⬇ descargar e instalar ollama"
+                            rootfsInstalled -> "⬇ instalar ollama (sin CUDA)"
                             else -> "⬇ instalar linux + ollama"
                         },
                         fg = if (state.ollamaInstalled) palette.pri else palette.bg0,
@@ -455,6 +523,7 @@ fun OllamaManagerDialog(
                     onPullModel = onPullModel,
                     onUseModel = onUseModel
                 )
+            }
             }
         }
     }
