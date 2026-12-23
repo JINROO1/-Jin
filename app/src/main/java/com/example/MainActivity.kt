@@ -114,6 +114,8 @@ private fun PiTerminalAppShell(
 ) {
     val palette = PiTheme.palette
     val ptyState by vm.ptyState.collectAsStateWithLifecycle()
+    val ptyTabs by vm.ptyTabs.collectAsStateWithLifecycle()
+    val activePtyTabId by vm.activePtyTabId.collectAsStateWithLifecycle()
     val context = androidx.compose.ui.platform.LocalContext.current
 
     val imagePicker = rememberLauncherForActivityResult(
@@ -301,6 +303,7 @@ private fun PiTerminalAppShell(
                                 onForkFromEntry = vm::forkSessionFromEntry,
                                 onRegenerateLast = vm::regenerateLastTurn,
                                 onRevertLastEdit = vm::revertLastCheckpoint,
+                                onEditUserMessage = vm::editUserMessage,
                                 showConsoleButton = !isWide
                             )
                             PiTab.PTY -> ShellScreen(
@@ -314,7 +317,12 @@ private fun PiTerminalAppShell(
                                 onSendArrow = vm::sendPtyArrow,
                                 onResize = vm::resizePty,
                                 onClear = vm::clearPtyOutput,
-                                onCopy = vm::copyToClipboard
+                                onCopy = vm::copyToClipboard,
+                                ptyTabs = ptyTabs,
+                                activeTabId = activePtyTabId,
+                                onSelectTab = vm::switchPtyTab,
+                                onNewTab = vm::createPtyTab,
+                                onCloseTab = vm::closePtyTab
                             )
                             PiTab.ENTORNO -> LinuxEnvScreen(
                                 state = state,

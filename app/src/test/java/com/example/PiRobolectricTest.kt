@@ -12,6 +12,7 @@ import com.example.engine.PiSessionStore
 import com.example.engine.PiSkillsStore
 import com.example.engine.TermEntry
 import com.example.engine.ToolKind
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -37,8 +38,9 @@ class PiRobolectricTest {
             AgentConversationMessage(
                 role = "assistant",
                 content = "Actualizado correctamente.",
+                thinkingText = "Verifiqué el confinamiento antes de editar.",
                 toolExchanges = listOf(
-                    AgentToolExchange("edit_file", "{\"path\":\"main.rs\"}", "ok")
+                    AgentToolExchange("edit_file", "{\"path\":\"main.rs\"}", "ok", callId = "call_abc123")
                 )
             )
         )
@@ -66,8 +68,10 @@ class PiRobolectricTest {
         val loaded = store.loadSession(sid)
         assertNotNull(loaded)
         assertEquals(2, loaded!!.messages.size)
+        assertEquals("Verifiqué el confinamiento antes de editar.", loaded.messages[1].thinkingText)
         assertEquals(1, loaded.messages[1].toolExchanges.size)
         assertEquals("edit_file", loaded.messages[1].toolExchanges[0].name)
+        assertEquals("call_abc123", loaded.messages[1].toolExchanges[0].callId)
         assertEquals(3, loaded.entries.size)
         assertTrue(loaded.entries[1] is TermEntry.ToolBlock)
 
@@ -119,6 +123,47 @@ class PiRobolectricTest {
 
         // Bloquear path traversal
         assertEquals(null, store.recordBeforeMutation(ws.absolutePath, "../escape.txt", "write_file"))
+    }
+
+    @Test
+    fun checkpointStore_revertsBinary_delete_and_move() {
+        val ctx = appContext()
+        val ws = File(ctx.cacheDir, "ws_cp_bin_test").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        val store = PiCheckpointStore(ctx)
+        store.clearAll()
+
+        // Binary delete revert
+        val originalBytes = byteArrayOf(0x00, 0x01, 0x7F, 0xFF.toByte(), 0x42, 0x0A, 0x00)
+        val binFile = File(ws, "data.bin").apply { writeBytes(originalBytes) }
+        assertNotNull(store.recordBeforeMutation(ws.absolutePath, "data.bin", "delete_file"))
+        assertTrue(binFile.delete())
+        assertFalse(binFile.exists())
+
+        // Move revert
+        val src = File(ws, "old.txt").apply { writeText("moved-payload") }
+        val dst = File(ws, "sub/new.txt")
+        assertNotNull(store.recordBeforeMutation(ws.absolutePath, "old.txt", "move_file", movedToRelPath = "sub/new.txt"))
+        dst.parentFile?.mkdirs()
+        assertTrue(src.renameTo(dst))
+        assertFalse(src.exists())
+        assertTrue(dst.exists())
+
+        // Revertir move_file -> regresa a old.txt y borra sub/new.txt
+        val rMove = store.revertLast(ws.absolutePath)
+        assertTrue(rMove.isSuccess)
+        assertTrue(src.exists())
+        assertFalse(dst.exists())
+        assertEquals("moved-payload", src.readText())
+
+        // Revertir delete_file binario -> restaura bytes exactos
+        val rDel = store.revertLast(ws.absolutePath)
+        assertTrue(rDel.isSuccess)
+        assertTrue(binFile.exists())
+        assertArrayEquals(originalBytes, binFile.readBytes())
+        assertEquals(0, store.count())
     }
 
     @Test

@@ -11,14 +11,14 @@ permissions:
   contents: read
 
 env:
-  ANDROID_API_LEVEL: "35"
+  ANDROID_API_LEVEL: "37"
   ANDROID_NDK_VERSION: "27.2.12479018"
 
 jobs:
   build-apk:
-    name: Build native libs (.so 16KB) & APK
+    name: Build native libs (.so 16KB), tests & APK
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -33,7 +33,11 @@ jobs:
       - name: Set up Android SDK & NDK r27c
         uses: android-actions/setup-android@v3
         with:
-          packages: "platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018"
+          packages: "platform-tools platforms;android-36 build-tools;36.0.0 ndk;27.2.12479018"
+
+      - name: Ensure Android API 37 platform (compileSdk 37)
+        run: |
+          sdkmanager --install "platforms;android-37" || echo "WARN: platforms;android-37 no disponible en el índice actual; Gradle intentará resolverlo."
 
       - name: Install Rust stable + Android targets
         uses: dtolnay/rust-toolchain@stable
@@ -98,26 +102,30 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build Debug APK
+      - name: Run JVM & Robolectric unit tests
         run: |
           chmod +x gradlew || true
+          ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Build Debug APK
+        run: |
           ./gradlew :app:assembleDebug --no-daemon --stacktrace
 
-      - name: Verify native .so libraries are packaged in APK
+      - name: Verify native .so libraries (incl. zstd-jni) are packaged in APK
         run: |
           APK="app/build/outputs/apk/debug/app-debug.apk"
           test -f "${APK}"
           echo "=== Librerías nativas dentro del APK ==="
           unzip -l "${APK}" | grep "lib/"
           for abi in arm64-v8a x86_64; do
-            for lib in libpi_engine.so libproot.so libproot_loader.so; do
+            for lib in libpi_engine.so libproot.so libproot_loader.so libzstd-jni-1.5.7-1.so; do
               unzip -l "${APK}" | grep -q "lib/${abi}/${lib}" || {
                 echo "ERROR: Falta lib/${abi}/${lib} dentro del APK"
                 exit 1
               }
             done
           done
-          echo "OK: Todas las librerías .so (16KB) están empaquetadas en el APK."
+          echo "OK: Todas las librerías .so (incl. libzstd-jni-1.5.7-1.so) están empaquetadas en el APK."
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4

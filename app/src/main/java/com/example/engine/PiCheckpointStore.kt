@@ -7,8 +7,9 @@ import java.io.File
 import java.util.UUID
 
 /**
- * Almacén de checkpoints para revertir ediciones de archivos (write_file / edit_file)
- * realizadas por el agente Pi dentro del workspace confinado.
+ * Almacén de checkpoints para revertir ediciones, creaciones, borrados y movimientos
+ * (write_file / edit_file / delete_file / move_file) realizados por el agente Pi.
+ * Soporta tanto archivos de texto como binarios (hasta 2 MB) guardando copias reales en disco.
  */
 class PiCheckpointStore(context: Context) {
 
@@ -16,15 +17,19 @@ class PiCheckpointStore(context: Context) {
         val id: String,
         val relPath: String,
         val existedBefore: Boolean,
-        val previousContent: String,
+        val blobName: String,
+        val movedToRelPath: String = "",
         val toolName: String,
         val timestampMs: Long
     )
 
-    private val file = File(File(context.filesDir, "checkpoints").apply { mkdirs() }, "history.json")
+    private val dir = File(context.filesDir, "checkpoints").apply { mkdirs() }
+    private val blobsDir = File(dir, "blobs").apply { mkdirs() }
+    private val file = File(dir, "history.json")
     private val maxItems = 40
+    private val maxBlobBytes = 2L * 1024L * 1024L
 
-    fun recordBeforeMutation(workspaceDir: String, relPath: String, toolName: String): Checkpoint? {
+    fun recordBeforeMutation(workspaceDir: String, relPath: String, toolName: String, movedToRelPath: String = ""): Checkpoint? {
         val cleanRel = relPath.trimStart('/')
         if (cleanRel.isBlank() || cleanRel.contains("..")) return null
         return runCatching {
@@ -32,17 +37,28 @@ class PiCheckpointStore(context: Context) {
             val target = File(base, cleanRel).canonicalFile
             if (!target.path.startsWith(base.path)) return null
             val existed = target.isFile
-            val prev = if (existed && target.length() <= 512 * 1024) target.readText() else ""
+            val id = "cp_${UUID.randomUUID().toString().take(8)}"
+            var blobName = ""
+            if (existed && target.length() <= maxBlobBytes) {
+                blobName = "$id.bak"
+                target.copyTo(File(blobsDir, blobName), overwrite = true)
+            }
             val cp = Checkpoint(
-                id = "cp_${UUID.randomUUID().toString().take(8)}",
+                id = id,
                 relPath = cleanRel,
                 existedBefore = existed,
-                previousContent = prev,
+                blobName = blobName,
+                movedToRelPath = movedToRelPath.trimStart('/'),
                 toolName = toolName,
                 timestampMs = System.currentTimeMillis()
             )
-            val next = (loadAll() + cp).takeLast(maxItems)
-            saveAll(next)
+            val all = loadAll() + cp
+            val kept = if (all.size > maxItems) {
+                val dropped = all.subList(0, all.size - maxItems)
+                dropped.forEach { old -> if (old.blobName.isNotEmpty()) File(blobsDir, old.blobName).delete() }
+                all.subList(all.size - maxItems, all.size)
+            } else all
+            saveAll(kept)
             cp
         }.getOrNull()
     }
@@ -65,19 +81,40 @@ class PiCheckpointStore(context: Context) {
         val base = File(workspaceDir).canonicalFile
         val target = File(base, cp.relPath).canonicalFile
         if (!target.path.startsWith(base.path)) throw SecurityException("ruta fuera de workspace")
-        if (cp.existedBefore) {
-            target.parentFile?.mkdirs()
-            target.writeText(cp.previousContent)
+
+        if (cp.movedToRelPath.isNotBlank() && !cp.movedToRelPath.contains("..")) {
+            val movedTarget = File(base, cp.movedToRelPath).canonicalFile
+            if (movedTarget.path.startsWith(base.path) && movedTarget.exists()) {
+                target.parentFile?.mkdirs()
+                if (!movedTarget.renameTo(target)) {
+                    movedTarget.copyTo(target, overwrite = true)
+                    movedTarget.delete()
+                }
+            }
+        } else if (cp.existedBefore) {
+            val blob = if (cp.blobName.isNotEmpty()) File(blobsDir, cp.blobName) else null
+            if (blob != null && blob.exists()) {
+                target.parentFile?.mkdirs()
+                blob.copyTo(target, overwrite = true)
+                blob.delete()
+            } else {
+                throw IllegalStateException("el respaldo de `${cp.relPath}` excedía 2 MB o ya no existe")
+            }
         } else {
             target.delete()
         }
         list.removeAt(idx)
         saveAll(list)
-        if (cp.existedBefore) "restaurado `${cp.relPath}` al estado previo" else "eliminado `${cp.relPath}` (no existía antes)"
+        when {
+            cp.movedToRelPath.isNotBlank() -> "movido `${cp.movedToRelPath}` de vuelta a `${cp.relPath}`"
+            cp.existedBefore -> "restaurado `${cp.relPath}` al estado previo"
+            else -> "eliminado `${cp.relPath}` (no existía antes)"
+        }
     }
 
     fun clearAll() {
         file.delete()
+        blobsDir.listFiles()?.forEach { it.delete() }
     }
 
     private fun loadAll(): List<Checkpoint> {
@@ -92,7 +129,8 @@ class PiCheckpointStore(context: Context) {
                             id = o.optString("id"),
                             relPath = o.optString("path"),
                             existedBefore = o.optBoolean("existed", false),
-                            previousContent = o.optString("prev"),
+                            blobName = o.optString("blob", ""),
+                            movedToRelPath = o.optString("moved_to", ""),
                             toolName = o.optString("tool", "edit"),
                             timestampMs = o.optLong("ts", 0L)
                         )
@@ -110,7 +148,8 @@ class PiCheckpointStore(context: Context) {
                     .put("id", cp.id)
                     .put("path", cp.relPath)
                     .put("existed", cp.existedBefore)
-                    .put("prev", cp.previousContent)
+                    .put("blob", cp.blobName)
+                    .put("moved_to", cp.movedToRelPath)
                     .put("tool", cp.toolName)
                     .put("ts", cp.timestampMs)
             )

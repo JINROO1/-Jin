@@ -68,6 +68,13 @@ import java.util.Locale
 import java.util.UUID
 import kotlin.random.Random
 
+data class PtyTabInfo(
+    val id: String,
+    val label: String,
+    val running: Boolean = false,
+    val mode: PtyMode = PtyMode.ANDROID_SH
+)
+
 class PiViewModel(application: Application) : AndroidViewModel(application) {
 
     private val prefs = PiPreferences(application)
@@ -77,12 +84,24 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     private val checkpointStore = PiCheckpointStore(application)
     private val mcpClient = PiMcpClient(application, keyStore)
     private val agentClient = PiAgentClient()
-    private val ptyController = PtySessionController(viewModelScope)
+
+    private var ptyTabSeq = 1
+    private val ptySessions = linkedMapOf<String, PtySessionController>()
+    private val _activePtyTabId = MutableStateFlow("pty_1")
+    val activePtyTabId: StateFlow<String> = _activePtyTabId.asStateFlow()
+    private val _ptyTabs = MutableStateFlow(listOf(PtyTabInfo(id = "pty_1", label = ">_ 1")))
+    val ptyTabs: StateFlow<List<PtyTabInfo>> = _ptyTabs.asStateFlow()
+    private val _ptyState = MutableStateFlow(PtyUiState())
+    val ptyState: StateFlow<PtyUiState> = _ptyState.asStateFlow()
+    private var ptyObserverJob: Job? = null
+
+    private fun activePtyController(): PtySessionController =
+        ptySessions[_activePtyTabId.value] ?: ptySessions.values.first()
+
+    val terminalBuffer: Vt100TerminalBuffer get() = activePtyController().terminalBuffer
 
     private val _state = MutableStateFlow(PiUiState())
     val state: StateFlow<PiUiState> = _state.asStateFlow()
-    val ptyState: StateFlow<PtyUiState> = ptyController.state
-    val terminalBuffer: Vt100TerminalBuffer get() = ptyController.terminalBuffer
 
     private val conversationHistory = mutableListOf<AgentConversationMessage>()
     private var activeJob: Job? = null
@@ -150,15 +169,15 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
 
-        // Sincronizar servicio en primer plano (Android 15 specialUse)
-        ptyController.setRunningListener { running, label ->
-            if (running) PiBackgroundService.updateStatus(getApplication(), label)
-            else syncBgServiceIdle()
-        }
+        // Inicializar primera pestaña PTY + servicio en primer plano (Android 15 specialUse)
+        val initialPty = makePtyController("pty_1")
+        ptySessions["pty_1"] = initialPty
+        observeActivePty("pty_1")
+
         PiBackgroundService.setStopListener {
             viewModelScope.launch {
                 interrupt()
-                stopPty()
+                stopAllPty()
             }
         }
 
@@ -177,13 +196,15 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         PiBackgroundService.setStopListener(null)
         agentClient.cancelActiveCall()
-        ptyController.stop()
+        ptyObserverJob?.cancel()
+        ptySessions.values.forEach { it.stop() }
         PiBackgroundService.stop(getApplication())
         super.onCleared()
     }
 
     private fun syncBgServiceIdle() {
-        if (!_state.value.busy && !_state.value.rootfsBusy && !ptyState.value.running) {
+        val anyPtyRunning = ptySessions.values.any { it.state.value.running }
+        if (!_state.value.busy && !_state.value.rootfsBusy && !anyPtyRunning) {
             PiBackgroundService.stop(getApplication())
         }
     }
@@ -395,6 +416,40 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(entries = entries) }
         }
         submit(lastUserText)
+    }
+
+    fun editUserMessage(entryId: String, newText: String) {
+        val trimmed = newText.trim()
+        if (trimmed.isEmpty()) return
+        if (_state.value.busy) {
+            showToast("interrumpe la ejecución primero (esc)", "⚠", isWarning = true)
+            return
+        }
+        val entries = _state.value.entries
+        val entryIdx = entries.indexOfFirst { it.id == entryId && it is TermEntry.UserMsg }
+        if (entryIdx < 0) return
+
+        // Cuántos UserMsg aparecen ANTES del mensaje editado (índice 0-based en el historial de usuario)
+        val userOrdinal = entries.take(entryIdx).count { it is TermEntry.UserMsg }
+        var seenUsers = 0
+        var convCutIdx = -1
+        for (i in conversationHistory.indices) {
+            if (conversationHistory[i].role == "user") {
+                if (seenUsers == userOrdinal) {
+                    convCutIdx = i
+                    break
+                }
+                seenUsers++
+            }
+        }
+        if (convCutIdx >= 0) {
+            while (conversationHistory.size > convCutIdx) {
+                conversationHistory.removeAt(conversationHistory.lastIndex)
+            }
+        }
+        val trimmedEntries = entries.take(entryIdx)
+        _state.update { it.copy(entries = trimmedEntries, compacted = false) }
+        submit(trimmed)
     }
 
     // ---------------------------------------------------------
@@ -674,20 +729,102 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // ---------------------------------------------------------
-    // PTY interactivo VT100/xterm (Rust JNI)
+    // PTY interactivo VT100/xterm (Rust JNI · multi-pestaña)
     // ---------------------------------------------------------
+
+    private fun makePtyController(tabId: String): PtySessionController {
+        val ctrl = PtySessionController(viewModelScope)
+        ctrl.setRunningListener { running, label ->
+            refreshPtyTabsSnapshot()
+            if (running) PiBackgroundService.updateStatus(getApplication(), label)
+            else syncBgServiceIdle()
+        }
+        return ctrl
+    }
+
+    private fun observeActivePty(tabId: String) {
+        ptyObserverJob?.cancel()
+        val ctrl = ptySessions[tabId] ?: return
+        _ptyState.value = ctrl.state.value
+        ptyObserverJob = viewModelScope.launch {
+            ctrl.state.collect { st ->
+                _ptyState.value = st
+                refreshPtyTabsSnapshot()
+            }
+        }
+    }
+
+    private fun refreshPtyTabsSnapshot() {
+        _ptyTabs.update { tabs ->
+            tabs.map { info ->
+                val st = ptySessions[info.id]?.state?.value
+                info.copy(running = st?.running ?: false, mode = st?.mode ?: info.mode)
+            }
+        }
+    }
+
+    fun createPtyTab() {
+        if (ptySessions.size >= 6) {
+            showToast("máximo 6 pestañas PTY simultáneas", "⚠", isWarning = true)
+            return
+        }
+        ptyTabSeq++
+        val id = "pty_$ptyTabSeq"
+        val ctrl = makePtyController(id)
+        ptySessions[id] = ctrl
+        _ptyTabs.update { it + PtyTabInfo(id = id, label = ">_ $ptyTabSeq") }
+        _activePtyTabId.value = id
+        observeActivePty(id)
+        PiSoundSynth.tick()
+    }
+
+    fun switchPtyTab(tabId: String) {
+        if (!ptySessions.containsKey(tabId)) return
+        _activePtyTabId.value = tabId
+        observeActivePty(tabId)
+        PiSoundSynth.tick()
+    }
+
+    fun closePtyTab(tabId: String) {
+        if (ptySessions.size <= 1) {
+            stopPty()
+            return
+        }
+        val removed = ptySessions.remove(tabId)
+        removed?.stop()
+        val remaining = _ptyTabs.value.filterNot { it.id == tabId }
+        _ptyTabs.value = remaining
+        if (_activePtyTabId.value == tabId) {
+            val nextId = remaining.last().id
+            _activePtyTabId.value = nextId
+            observeActivePty(nextId)
+        }
+        syncBgServiceIdle()
+        PiSoundSynth.tick()
+    }
 
     fun startPty(mode: PtyMode): Boolean {
         val diag = _state.value.envDiagnostics ?: return false
-        return ptyController.start(mode, diag, _state.value.launchPlan, _state.value.distro)
+        val ok = activePtyController().start(mode, diag, _state.value.launchPlan, _state.value.distro)
+        refreshPtyTabsSnapshot()
+        return ok
     }
 
-    fun stopPty() = ptyController.stop()
-    fun sendPtyLine(line: String) = ptyController.sendLine(line)
-    fun sendPtyRaw(data: String) = ptyController.sendRaw(data)
-    fun sendPtyArrow(dir: Char) = ptyController.sendArrow(dir)
-    fun resizePty(rows: Int, cols: Int) = ptyController.resize(rows, cols)
-    fun clearPtyOutput() = ptyController.clearOutput()
+    fun stopPty() {
+        activePtyController().stop()
+        refreshPtyTabsSnapshot()
+    }
+
+    private fun stopAllPty() {
+        ptySessions.values.forEach { it.stop() }
+        refreshPtyTabsSnapshot()
+    }
+
+    fun sendPtyLine(line: String) = activePtyController().sendLine(line)
+    fun sendPtyRaw(data: String) = activePtyController().sendRaw(data)
+    fun sendPtyArrow(dir: Char) = activePtyController().sendArrow(dir)
+    fun resizePty(rows: Int, cols: Int) = activePtyController().resize(rows, cols)
+    fun clearPtyOutput() = activePtyController().clearOutput()
 
     // ---------------------------------------------------------
     // Entorno Linux / proot / chroot / Rootfs (.tar.gz / .tar.zst)
@@ -1023,6 +1160,10 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             showToast("espera a que pi termine (esc interrumpe)", "⚠", isWarning = true)
             return
         }
+        compactSessionInternal(auto = false)
+    }
+
+    private fun compactSessionInternal(auto: Boolean) {
         val result = PiNativeBridge.compactMessages(conversationHistory.map { it.role to it.content })
         val summary = result.optString("summary", "sesión compactada")
         val before = result.optInt("before_tokens", _state.value.tokIn + _state.value.tokOut)
@@ -1030,15 +1171,25 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         conversationHistory.clear()
         conversationHistory.add(AgentConversationMessage("assistant", summary))
         val banner = _state.value.entries.firstOrNull { it is TermEntry.Banner } ?: TermEntry.Banner()
+        val label = if (auto) {
+            "⧉ auto-compactado al superar 85% de contexto: $summary ($before → $after tok)"
+        } else {
+            "⧉ $summary ($before → $after tok)"
+        }
         _state.update {
             it.copy(
                 compacted = true,
-                entries = listOf(banner, TermEntry.CompactNote(id = uid(), summary = "⧉ $summary ($before → $after tok)"))
+                entries = if (auto) it.entries + TermEntry.CompactNote(id = uid(), summary = label)
+                else listOf(banner, TermEntry.CompactNote(id = uid(), summary = label))
             )
         }
         persistCurrentSession()
         PiSoundSynth.ok()
-        showToast("contexto compactado ($before → $after tok)", "⧉")
+        showToast(
+            if (auto) "auto-compactado al ≥85% ctx ($before → $after tok)"
+            else "contexto compactado ($before → $after tok)",
+            "⧉"
+        )
     }
 
     private suspend fun handleSlashCommand(raw: String) {
@@ -1188,6 +1339,9 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun handleRealAgentTurn(userText: String, attachments: List<PiAttachment>) {
+        if (_state.value.contextPercent >= 85 && conversationHistory.size > 4 && !_state.value.compacted) {
+            compactSessionInternal(auto = true)
+        }
         val cfg = _state.value.providerConfig
         val apiKey = keyStore.loadApiKey(cfg.provider.key)
         val diag = _state.value.envDiagnostics ?: AndroidLinuxEnv.inspect(getApplication(), _state.value.distro)
@@ -1198,6 +1352,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         appendEntry(TermEntry.ThinkLine(id = thinkId, label = "conectando (SSE) con ${cfg.provider.label}…", done = false))
         val toolIdByCallId = mutableMapOf<String, String>()
         val streamEntryId = mutableMapOf<String, String>()
+        val liveThinking = StringBuilder()
 
         val reply = agentClient.runAgentTurn(
             config = cfg,
@@ -1216,6 +1371,11 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             onEvent = { ev ->
                 when (ev) {
                     is AgentLoopEvent.Status -> updateThink(thinkId, ev.label, false)
+                    is AgentLoopEvent.ThinkingDelta -> {
+                        liveThinking.append(ev.text)
+                        val snippet = liveThinking.toString().replace('\n', ' ').trim().takeLast(90)
+                        if (snippet.isNotEmpty()) updateThink(thinkId, "pensando: $snippet", false)
+                    }
                     is AgentLoopEvent.ToolStarted -> {
                         val entryId = uid()
                         toolIdByCallId[ev.callId] = entryId
@@ -1225,7 +1385,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                         toolIdByCallId[ev.callId]?.let { entryId ->
                             updateToolBlock(entryId, ev.ok, ev.summaryBadge, ev.output, ev.diffText, ev.durationMs)
                         }
-                        if (ev.name == "write_file" || ev.name == "edit_file") {
+                        if (ev.name == "write_file" || ev.name == "edit_file" || ev.name == "delete_file" || ev.name == "move_file") {
                             _state.update { it.copy(checkpointCount = checkpointStore.count()) }
                         }
                     }

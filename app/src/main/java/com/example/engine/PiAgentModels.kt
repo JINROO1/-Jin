@@ -123,15 +123,17 @@ data class AgentToolCall(
 data class AgentToolExchange(
     val name: String,
     val argsSummary: String,
-    val resultSummary: String
+    val resultSummary: String,
+    val callId: String = ""
 )
 
 data class AgentConversationMessage(
     val role: String, // "user" | "assistant"
     val content: String,
-    val toolExchanges: List<AgentToolExchange> = emptyList()
+    val toolExchanges: List<AgentToolExchange> = emptyList(),
+    val thinkingText: String = ""
 ) {
-    /** Reconstruye el contenido con el rastro estructurado de tool_calls para continuidad entre turnos. */
+    /** Reconstruye el contenido con el rastro estructurado de tool_calls como fallback entre proveedores distintos. */
     fun toModelText(): String {
         if (toolExchanges.isEmpty()) return content
         val trace = toolExchanges.joinToString("\n") { ex ->
@@ -156,6 +158,7 @@ sealed interface AgentLoopEvent {
     data class AssistantStreamStart(val streamId: String) : AgentLoopEvent
     data class AssistantStreamUpdate(val streamId: String, val markdown: String) : AgentLoopEvent
     data class AssistantStreamEnd(val streamId: String, val markdown: String) : AgentLoopEvent
+    data class ThinkingDelta(val text: String) : AgentLoopEvent
     data class Usage(val inputTokens: Int, val outputTokens: Int) : AgentLoopEvent
     data class Error(val message: String) : AgentLoopEvent
 }

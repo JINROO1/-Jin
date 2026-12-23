@@ -42,8 +42,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -110,6 +112,7 @@ fun TerminalScreen(
     onForkFromEntry: (String) -> Unit,
     onRegenerateLast: () -> Unit,
     onRevertLastEdit: () -> Unit,
+    onEditUserMessage: (String, String) -> Unit = { _, _ -> },
     showConsoleButton: Boolean,
     modifier: Modifier = Modifier
 ) {
@@ -244,7 +247,11 @@ fun TerminalScreen(
                         items(state.entries, key = { it.id }) { entry ->
                             when (entry) {
                                 is TermEntry.Banner -> PiBannerView(entry)
-                                is TermEntry.UserMsg -> UserMessageRow(entry)
+                                is TermEntry.UserMsg -> UserMessageRow(
+                                    entry = entry,
+                                    enabled = !state.busy,
+                                    onEditSubmit = { newText -> onEditUserMessage(entry.id, newText) }
+                                )
                                 is TermEntry.AgentMsg -> AgentMessageRow(
                                     entry = entry,
                                     isLatest = entry.id == lastAgentId && !state.busy,
@@ -679,29 +686,126 @@ private fun TerminalHeaderChip(label: String, tag: String, onClick: () -> Unit) 
 }
 
 @Composable
-private fun UserMessageRow(entry: TermEntry.UserMsg) {
+private fun UserMessageRow(
+    entry: TermEntry.UserMsg,
+    enabled: Boolean = true,
+    onEditSubmit: (String) -> Unit = {}
+) {
     val palette = PiTheme.palette
     val fx = PiTheme.fx
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        Text("❯", color = palette.accents.amber, fontFamily = JetBrainsMonoFamily, fontWeight = FontWeight.Bold)
-        Text(
-            text = entry.text,
-            color = palette.priBright,
-            fontFamily = JetBrainsMonoFamily,
-            fontWeight = FontWeight.Medium,
-            fontSize = fx.fontSizeSp.sp,
-            lineHeight = (fx.fontSizeSp * fx.lineHeight).sp,
-            modifier = Modifier.weight(1f)
-        )
-        Text(
-            text = entry.time,
-            color = palette.faint,
-            fontFamily = JetBrainsMonoFamily,
-            fontSize = 10.sp
-        )
+    var editing by remember(entry.id) { mutableStateOf(false) }
+    var draft by remember(entry.id, entry.text) { mutableStateOf(entry.text) }
+
+    if (editing) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 4.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(palette.surface)
+                .border(1.dp, palette.accents.amber.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text("✎", color = palette.accents.amber, fontFamily = JetBrainsMonoFamily, fontWeight = FontWeight.Bold)
+            BasicTextField(
+                value = draft,
+                onValueChange = { draft = it },
+                maxLines = 4,
+                textStyle = TextStyle(
+                    color = palette.priBright,
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = fx.fontSizeSp.sp,
+                    lineHeight = (fx.fontSizeSp * fx.lineHeight).sp
+                ),
+                cursorBrush = SolidColor(palette.pri),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(onSend = {
+                    val trimmed = draft.trim()
+                    if (trimmed.isNotEmpty()) {
+                        editing = false
+                        onEditSubmit(trimmed)
+                    }
+                }),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("user_edit_input")
+            )
+            Box(
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(palette.bg1)
+                    .border(1.dp, palette.border, RoundedCornerShape(7.dp))
+                    .clickable {
+                        draft = entry.text
+                        editing = false
+                    }
+                    .testTag("user_edit_cancel_btn")
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("✕", color = palette.dim, fontFamily = JetBrainsMonoFamily, fontSize = 11.sp)
+            }
+            Box(
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(palette.pri)
+                    .clickable {
+                        val trimmed = draft.trim()
+                        if (trimmed.isNotEmpty()) {
+                            editing = false
+                            onEditSubmit(trimmed)
+                        }
+                    }
+                    .testTag("user_edit_send_btn")
+                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("↵", color = palette.bg0, fontFamily = JetBrainsMonoFamily, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            }
+        }
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.Top
+        ) {
+            Text("❯", color = palette.accents.amber, fontFamily = JetBrainsMonoFamily, fontWeight = FontWeight.Bold)
+            Text(
+                text = entry.text,
+                color = palette.priBright,
+                fontFamily = JetBrainsMonoFamily,
+                fontWeight = FontWeight.Medium,
+                fontSize = fx.fontSizeSp.sp,
+                lineHeight = (fx.fontSizeSp * fx.lineHeight).sp,
+                modifier = Modifier.weight(1f)
+            )
+            if (enabled) {
+                Text(
+                    text = "✎",
+                    color = palette.dim,
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 11.sp,
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clickable {
+                            draft = entry.text
+                            editing = true
+                        }
+                        .testTag("user_edit_btn")
+                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                )
+            }
+            Text(
+                text = entry.time,
+                color = palette.faint,
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 10.sp
+            )
+        }
     }
 }
 

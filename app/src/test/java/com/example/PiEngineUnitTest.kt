@@ -5,10 +5,13 @@ import com.example.engine.AgentToolExchange
 import com.example.engine.LinuxDistro
 import com.example.engine.PiPricing
 import com.example.engine.PiProvider
+import com.example.engine.PiWebFetcher
 import com.example.engine.RootfsInstaller
 import com.example.engine.Vt100TerminalBuffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -108,5 +111,36 @@ class PiEngineUnitTest {
     fun rootfsBootstrapCommands_matchDistro() {
         assertTrue(RootfsInstaller.bootstrapPackagesCommand(LinuxDistro.ALPINE_321).contains("apk add"))
         assertTrue(RootfsInstaller.bootstrapPackagesCommand(LinuxDistro.DEBIAN_BOOKWORM).contains("apt-get install"))
+    }
+
+    @Test
+    fun webFetcher_validatePublicUrl_blocksPrivateAndLocalHosts() {
+        assertNull(PiWebFetcher.validatePublicUrl("https://example.com/docs"))
+        assertNull(PiWebFetcher.validatePublicUrl("http://rust-lang.org"))
+
+        assertNotNull(PiWebFetcher.validatePublicUrl("http://127.0.0.1:8080/secret"))
+        assertNotNull(PiWebFetcher.validatePublicUrl("http://localhost/admin"))
+        assertNotNull(PiWebFetcher.validatePublicUrl("http://printer.local"))
+        assertNotNull(PiWebFetcher.validatePublicUrl("http://metadata.internal"))
+        assertNotNull(PiWebFetcher.validatePublicUrl("http://10.0.0.1"))
+        assertNotNull(PiWebFetcher.validatePublicUrl("http://172.16.0.5"))
+        assertNotNull(PiWebFetcher.validatePublicUrl("http://192.168.1.5"))
+        assertNotNull(PiWebFetcher.validatePublicUrl("http://169.254.169.254/latest/meta-data"))
+        assertNotNull(PiWebFetcher.validatePublicUrl("http://100.64.0.1"))
+        assertNotNull(PiWebFetcher.validatePublicUrl("http://[::1]/"))
+        assertNotNull(PiWebFetcher.validatePublicUrl("file:///etc/passwd"))
+        assertNotNull(PiWebFetcher.validatePublicUrl("ftp://example.com/file"))
+    }
+
+    @Test
+    fun webFetcher_stripHtml_removesScriptsStylesAndDecodesEntities() {
+        val raw = "<html><head><style>body{color:red}</style></head>" +
+            "<body><h1>Hola &amp; mundo</h1><script>alert(1)</script><p>Texto &lt;ok&gt; &quot;ya&quot;</p></body></html>"
+        val stripped = PiWebFetcher.stripHtml(raw)
+        assertTrue(stripped.contains("Hola & mundo"))
+        assertTrue(stripped.contains("Texto <ok> \"ya\""))
+        assertFalse(stripped.contains("alert(1)"))
+        assertFalse(stripped.contains("color:red"))
+        assertFalse(stripped.contains("<h1>"))
     }
 }

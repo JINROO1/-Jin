@@ -90,6 +90,15 @@ pub fn execute_tool_json(request_json: &str) -> String {
             let max_hits = root.get("max_hits").and_then(JsonValue::as_u64).unwrap_or(40).clamp(1, 200) as usize;
             grep_search(base_dir, query, max_hits)
         }
+        "delete_file" => {
+            let path = root.get("path").and_then(JsonValue::as_str).unwrap_or("");
+            delete_file(base_dir, path)
+        }
+        "move_file" => {
+            let from = root.get("from_path").and_then(JsonValue::as_str).unwrap_or("");
+            let to = root.get("to_path").and_then(JsonValue::as_str).unwrap_or("");
+            move_file(base_dir, from, to)
+        }
         other => format!(
             r#"{{"ok":false,"error":{}}}"#,
             escape_json_str(&format!("herramienta desconocida: {}", other))
@@ -298,3 +307,77 @@ fn grep_search(base_dir: &str, query: &str, max_hits: usize) -> String {
         json_str_array(&hits)
     )
 }
+
+fn delete_file(base_dir: &str, rel_path: &str) -> String {
+    if rel_path.trim().is_empty() || rel_path.trim() == "." {
+        return r#"{"ok":false,"error":"no se puede borrar la raíz del workspace"}"#.into();
+    }
+    let base = match fs::canonicalize(base_dir) {
+        Ok(b) => b,
+        Err(e) => return format!(r#"{{"ok":false,"error":{}}}"#, escape_json_str(&e.to_string())),
+    };
+    let target = match confine_path(base_dir, rel_path, false) {
+        Ok(p) => p,
+        Err(e) => return format!(r#"{{"ok":false,"error":{}}}"#, escape_json_str(&e)),
+    };
+    if target == base {
+        return r#"{"ok":false,"error":"no se puede borrar la raíz del workspace"}"#.into();
+    }
+    let res = if target.is_dir() {
+        fs::remove_dir_all(&target)
+    } else {
+        fs::remove_file(&target)
+    };
+    match res {
+        Ok(_) => format!(
+            r#"{{"ok":true,"deleted":{}}}"#,
+            escape_json_str(rel_path)
+        ),
+        Err(e) => format!(r#"{{"ok":false,"error":{}}}"#, escape_json_str(&e.to_string())),
+    }
+}
+
+fn move_file(base_dir: &str, from_rel: &str, to_rel: &str) -> String {
+    if from_rel.trim().is_empty() || to_rel.trim().is_empty() {
+        return r#"{"ok":false,"error":"from_path y to_path son obligatorios"}"#.into();
+    }
+    let src = match confine_path(base_dir, from_rel, false) {
+        Ok(p) => p,
+        Err(e) => return format!(r#"{{"ok":false,"error":{}}}"#, escape_json_str(&e)),
+    };
+    let dst = match confine_path(base_dir, to_rel, true) {
+        Ok(p) => p,
+        Err(e) => return format!(r#"{{"ok":false,"error":{}}}"#, escape_json_str(&e)),
+    };
+    if let Some(parent) = dst.parent() {
+        if let Err(e) = fs::create_dir_all(parent) {
+            return format!(r#"{{"ok":false,"error":{}}}"#, escape_json_str(&e.to_string()));
+        }
+    }
+    match fs::rename(&src, &dst) {
+        Ok(_) => format!(
+            r#"{{"ok":true,"from":{},"to":{}}}"#,
+            escape_json_str(from_rel),
+            escape_json_str(to_rel)
+        ),
+        Err(_) => {
+            // Fallback si hay rename cross-device
+            if src.is_file() {
+                if let Err(e) = fs::copy(&src, &dst) {
+                    return format!(r#"{{"ok":false,"error":{}}}"#, escape_json_str(&e.to_string()));
+                }
+                if let Err(e) = fs::remove_file(&src) {
+                    return format!(r#"{{"ok":false,"error":{}}}"#, escape_json_str(&e.to_string()));
+                }
+                format!(
+                    r#"{{"ok":true,"from":{},"to":{}}}"#,
+                    escape_json_str(from_rel),
+                    escape_json_str(to_rel)
+                )
+            } else {
+                r#"{"ok":false,"error":"no se pudo mover el directorio"}"#.into()
+            }
+        }
+    }
+}
+

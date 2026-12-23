@@ -24,6 +24,8 @@ data class PtyUiState(
     val renderTick: Long = 0L,
     val altScreenActive: Boolean = false,
     val appCursorKeys: Boolean = false,
+    val mouseTrackingEnabled: Boolean = false,
+    val lastHyperlinkUrl: String = "",
     val title: String = "",
     val statusLine: String = "sin sesión activa",
     val rows: Int = 28,
@@ -218,6 +220,8 @@ class PtySessionController(private val scope: CoroutineScope) {
                 statusLine = statusLine ?: cur.statusLine,
                 altScreenActive = terminalBuffer.isAltScreenActive(),
                 appCursorKeys = terminalBuffer.appCursorKeys,
+                mouseTrackingEnabled = terminalBuffer.mouseTrackingEnabled,
+                lastHyperlinkUrl = terminalBuffer.lastHyperlinkUrl,
                 title = terminalBuffer.windowTitle,
                 renderTick = cur.renderTick + 1
             )

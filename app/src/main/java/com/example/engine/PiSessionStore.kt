@@ -61,12 +61,16 @@ class PiSessionStore(context: Context) {
                     msg.toolExchanges.take(24).forEach { ex ->
                         exArr.put(
                             JSONObject()
+                                .put("id", ex.callId)
                                 .put("name", ex.name)
                                 .put("args", ex.argsSummary.take(240))
                                 .put("res", ex.resultSummary.take(400))
                         )
                     }
                     obj.put("tool_exchanges", exArr)
+                }
+                if (msg.thinkingText.isNotBlank()) {
+                    obj.put("thinking", msg.thinkingText.take(4000))
                 }
                 msgArr.put(obj)
             }
@@ -105,11 +109,19 @@ class PiSessionStore(context: Context) {
                             AgentToolExchange(
                                 name = ex.optString("name"),
                                 argsSummary = ex.optString("args"),
-                                resultSummary = ex.optString("res")
+                                resultSummary = ex.optString("res"),
+                                callId = ex.optString("id")
                             )
                         }
                     } else emptyList()
-                    add(AgentConversationMessage(o.optString("role", "user"), o.optString("content", ""), exchanges))
+                    add(
+                        AgentConversationMessage(
+                            role = o.optString("role", "user"),
+                            content = o.optString("content", ""),
+                            toolExchanges = exchanges,
+                            thinkingText = o.optString("thinking", "")
+                        )
+                    )
                 }
             }
             val entryArr = root.optJSONArray("entries") ?: JSONArray()
