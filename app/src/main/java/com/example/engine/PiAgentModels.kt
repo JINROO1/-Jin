@@ -50,6 +50,14 @@ enum class PiProvider(
         requiresKey = false,
         wireFormat = "openai"
     ),
+    BANSOS(
+        key = "bansos",
+        label = "Bansos Router (Gratis)",
+        defaultBaseUrl = "http://127.0.0.1:17070/v1/chat/completions",
+        defaultModel = "auto",
+        requiresKey = false,
+        wireFormat = "openai"
+    ),
     CUSTOM(
         key = "custom",
         label = "Custom OpenAI-compat",
@@ -160,6 +168,8 @@ sealed interface AgentLoopEvent {
     data class AssistantStreamUpdate(val streamId: String, val markdown: String) : AgentLoopEvent
     data class AssistantStreamEnd(val streamId: String, val markdown: String) : AgentLoopEvent
     data class ThinkingDelta(val text: String) : AgentLoopEvent
+    data class TodoUpdated(val items: List<TodoItem>) : AgentLoopEvent
+    data class ExtensionUiOpsEvent(val extensionId: String, val extensionName: String, val ops: ExtUiOps) : AgentLoopEvent
     data class Usage(val inputTokens: Int, val outputTokens: Int) : AgentLoopEvent
     data class Error(val message: String) : AgentLoopEvent
 }

@@ -11,6 +11,7 @@ import com.example.engine.BadgeKind
 import com.example.engine.CostRow
 import com.example.engine.DiffLine
 import com.example.engine.DiffLineKind
+import com.example.engine.ExtUiOps
 import com.example.engine.LinuxBackend
 import com.example.engine.LinuxDistro
 import com.example.engine.LinuxEnvDiagnostics
@@ -23,8 +24,11 @@ import com.example.engine.PiAgentClient
 import com.example.engine.PiAttachment
 import com.example.engine.PiAttachmentUtils
 import com.example.engine.PiBackgroundService
+import com.example.engine.PiBansosExtension
 import com.example.engine.PiCheckpointStore
 import com.example.engine.PiExportUtils
+import com.example.engine.PiExtStatusPill
+import com.example.engine.PiExtWidget
 import com.example.engine.PiExtensionItem
 import com.example.engine.PiExtensionStore
 import com.example.engine.PiFxSettings
@@ -42,6 +46,7 @@ import com.example.engine.PiSoundSynth
 import com.example.engine.PiTab
 import com.example.engine.PiThemeId
 import com.example.engine.PiUiState
+import com.example.engine.PiWebFetcher
 import com.example.engine.SlashCommand
 import com.example.engine.PtyMode
 import com.example.engine.PtySessionController
@@ -111,6 +116,10 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     private var activeJob: Job? = null
     private var pendingPermId: String? = null
     private var pendingPermDeferred: CompletableDeferred<PermDecision>? = null
+    private var pendingQuestionId: String? = null
+    private var pendingQuestionDeferred: CompletableDeferred<String>? = null
+    private val runtimeExtPills = linkedMapOf<String, List<PiExtStatusPill>>()
+    private val runtimeExtWidgets = linkedMapOf<String, List<PiExtWidget>>()
     private var toastSeq = 0L
     private var historyIndex = -1
 
@@ -165,6 +174,8 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                 savedSessions = sessionStore.listSessions(),
                 mcpServers = savedServers,
                 extensions = savedExtensions,
+                extStatusPills = savedExtensions.filter { it.enabled }.flatMap { it.ui.statusPills },
+                extWidgets = savedExtensions.filter { it.enabled }.flatMap { it.ui.widgets },
                 skills = savedSkills,
                 alwaysAllowedCommands = savedAlwaysAllowed,
                 tokIn = loadedSession?.tokIn ?: 0,
@@ -280,6 +291,15 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(providerConfig = config, providerKeyReady = keyReady, providerDialogOpen = false) }
         PiSoundSynth.ok()
         showToast("proveedor activo: ${config.provider.label} · ${config.model}", "✔")
+    }
+
+    suspend fun testProviderConnection(config: PiProviderConfig, newApiKey: String?): Result<String> {
+        val effectiveKey = if (!newApiKey.isNullOrBlank()) {
+            newApiKey.trim()
+        } else {
+            withContext(Dispatchers.IO) { runCatching { keyStore.loadApiKey(config.provider.key) }.getOrDefault("") }
+        }
+        return agentClient.testConnection(config, effectiveKey)
     }
 
     // ---------------------------------------------------------
@@ -615,7 +635,12 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             val res = extensionStore.importFromUri(uri, name)
             if (res.isSuccess) {
                 val item = res.getOrThrow()
-                _state.update { it.copy(extensions = extensionStore.loadExtensions()) }
+                val next = extensionStore.loadExtensions()
+                runtimeExtPills.remove(item.id)
+                runtimeExtWidgets.remove(item.id)
+                _state.update { it.copy(extensions = next) }
+                syncExtensionUi(next)
+                item.ui.themeId?.let { t -> PiThemeId.fromQuery(t)?.let { applyTheme(it) } }
                 PiSoundSynth.chime()
                 showToast("extensión cargada: ${item.name}", "✔")
             } else {
@@ -635,6 +660,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val next = extensionStore.addQuickExtension(name, description, slashCmd, actionType, payload, systemPrompt)
         _state.update { it.copy(extensions = next) }
+        syncExtensionUi(next)
         PiSoundSynth.ok()
         showToast("extensión guardada: $name", "✔")
     }
@@ -643,19 +669,112 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         val obj = JSONObject(PiExtensionStore.SAMPLE_MANIFEST_JSON)
         val item = extensionStore.parseExtensionJson(obj, defaultSource = "local") ?: return
         val next = extensionStore.addOrReplaceExtension(item)
+        runtimeExtPills.remove(item.id)
+        runtimeExtWidgets.remove(item.id)
         _state.update { it.copy(extensions = next) }
+        syncExtensionUi(next)
         PiSoundSynth.chime()
         showToast("ejemplo instalado: ${item.name} (/audit)", "✔")
     }
 
+    fun installPiBansosExtension() {
+        val item = PiBansosExtension.buildExtensionItem()
+        val next = extensionStore.addOrReplaceExtension(item)
+        runtimeExtPills.remove(item.id)
+        runtimeExtWidgets.remove(item.id)
+        _state.update { it.copy(extensions = next) }
+        syncExtensionUi(next)
+        PiSoundSynth.chime()
+        showToast("pi-bansos instalado (/bansos)", "⚡")
+        if (!_state.value.busy) {
+            submit("/bansos status")
+        }
+    }
+
     fun toggleExtension(id: String, enabled: Boolean) {
-        _state.update { it.copy(extensions = extensionStore.toggleExtension(id, enabled)) }
+        val next = extensionStore.toggleExtension(id, enabled)
+        if (!enabled) {
+            runtimeExtPills.remove(id)
+            runtimeExtWidgets.remove(id)
+        }
+        _state.update { it.copy(extensions = next) }
+        syncExtensionUi(next)
         PiSoundSynth.tick()
     }
 
     fun deleteExtension(id: String) {
-        _state.update { it.copy(extensions = extensionStore.deleteExtension(id)) }
+        val next = extensionStore.deleteExtension(id)
+        runtimeExtPills.remove(id)
+        runtimeExtWidgets.remove(id)
+        _state.update { it.copy(extensions = next) }
+        syncExtensionUi(next)
         showToast("extensión eliminada", "⌫")
+    }
+
+    fun dismissExtensionWidget(extensionId: String, widgetId: String) {
+        val current = _state.value.extWidgets.filter { it.extensionId == extensionId && it.id != widgetId }
+        runtimeExtWidgets[extensionId] = current
+        syncExtensionUi()
+        PiSoundSynth.tick()
+    }
+
+    private fun syncExtensionUi(exts: List<PiExtensionItem> = _state.value.extensions) {
+        val enabledIds = exts.filter { it.enabled }.map { it.id }.toSet()
+        runtimeExtPills.keys.retainAll(enabledIds)
+        runtimeExtWidgets.keys.retainAll(enabledIds)
+        val pills = exts.filter { it.enabled }.flatMap { ext ->
+            runtimeExtPills[ext.id] ?: ext.ui.statusPills
+        }
+        val widgets = exts.filter { it.enabled }.flatMap { ext ->
+            runtimeExtWidgets[ext.id] ?: ext.ui.widgets
+        }
+        _state.update { it.copy(extStatusPills = pills, extWidgets = widgets) }
+    }
+
+    private fun applyExtensionUiOps(extensionId: String, extensionName: String, ops: ExtUiOps) {
+        if (ops.clearUi) {
+            runtimeExtPills.remove(extensionId)
+            runtimeExtWidgets.remove(extensionId)
+        }
+        ops.statusPills?.let { runtimeExtPills[extensionId] = it }
+        ops.widgets?.let { runtimeExtWidgets[extensionId] = it }
+        if (ops.clearUi || ops.statusPills != null || ops.widgets != null) {
+            syncExtensionUi()
+        }
+        ops.theme?.let { query ->
+            PiThemeId.fromQuery(query)?.let { applyTheme(it) }
+        }
+        ops.providerOverride?.let { ov ->
+            val prov = PiProvider.fromKey(ov.providerKey)
+            val prev = _state.value.providerConfig
+            val updated = prev.copy(
+                provider = prov,
+                model = ov.model.ifBlank { prov.defaultModel },
+                baseUrl = ov.baseUrl.ifBlank { prov.defaultBaseUrl }
+            )
+            keyStore.saveProviderConfig(updated)
+            val keyReady = !prov.requiresKey || keyStore.hasKey(prov.key)
+            _state.update { it.copy(providerConfig = updated, providerKeyReady = keyReady) }
+        }
+        ops.card?.let { c ->
+            appendEntry(
+                TermEntry.ExtensionUiCard(
+                    id = uid(),
+                    extensionId = extensionId,
+                    extensionName = extensionName,
+                    title = c.title,
+                    subtitle = c.subtitle,
+                    badge = c.badge,
+                    accent = c.accent,
+                    body = c.body,
+                    rows = c.rows,
+                    actions = c.actions
+                )
+            )
+        }
+        ops.notify?.let { n ->
+            showToast(n.message, n.icon, isWarning = n.isWarning, isError = n.isError)
+        }
     }
 
     fun reloadExtensionsAndContext() {
@@ -664,6 +783,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         val (exts, wsCount) = extensionStore.scanWorkspaceExtensions(diag.workspaceDir)
         val skills = skillsStore.loadSkills()
         _state.update { it.copy(extensions = exts, skills = skills) }
+        syncExtensionUi(exts)
         refreshMcpTools(silent = true)
         PiSoundSynth.ok()
         val msg = "recargado: ${exts.count { it.enabled }} extensiones ($wsCount en .pi/extensions), ${skills.count { it.enabled }} skills, ${_state.value.mcpTools.size} MCP tools"
@@ -754,6 +874,17 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(modelIndex = nextIdx, providerConfig = updatedCfg) }
         PiSoundSynth.ok()
         showToast("modelo: $nextModel", "◉")
+    }
+
+    fun cycleThinking() {
+        val levels = listOf("off", "low", "medium", "high")
+        val cur = _state.value.providerConfig.thinkingLevel.lowercase()
+        val next = levels[(levels.indexOf(cur).coerceAtLeast(0) + 1) % levels.size]
+        val updatedCfg = _state.value.providerConfig.copy(thinkingLevel = next)
+        keyStore.saveProviderConfig(updatedCfg)
+        _state.update { it.copy(providerConfig = updatedCfg) }
+        PiSoundSynth.tick()
+        showToast("razonamiento: $next", "◉")
     }
 
     fun toggleDemoTask(taskId: String) {
@@ -1149,6 +1280,24 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
 
     fun hasPendingPermission(): Boolean = pendingPermId != null
 
+    fun answerQuestion(entryId: String, answer: String) {
+        val clean = answer.trim()
+        if (clean.isEmpty()) return
+        _state.update { st ->
+            st.copy(
+                entries = st.entries.map {
+                    if (it is TermEntry.QuestionPrompt && it.id == entryId) it.copy(answer = clean) else it
+                }
+            )
+        }
+        PiSoundSynth.tick()
+        if (entryId == pendingQuestionId) {
+            pendingQuestionDeferred?.complete(clean)
+            pendingQuestionId = null
+            pendingQuestionDeferred = null
+        }
+    }
+
     fun submit(rawOverride: String? = null) {
         val currentAtts = _state.value.attachments
         val text = (rawOverride ?: _state.value.promptText).trim()
@@ -1180,7 +1329,11 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                 PiSoundSynth.err()
             } finally {
                 pendingPermId = null
+                pendingPermDeferred?.cancel()
                 pendingPermDeferred = null
+                pendingQuestionId = null
+                pendingQuestionDeferred?.cancel()
+                pendingQuestionDeferred = null
                 _state.update { it.copy(busy = false) }
                 syncBgServiceIdle()
             }
@@ -1193,7 +1346,11 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         activeJob?.cancel()
         activeJob = null
         pendingPermId = null
+        pendingPermDeferred?.cancel()
         pendingPermDeferred = null
+        pendingQuestionId = null
+        pendingQuestionDeferred?.cancel()
+        pendingQuestionDeferred = null
         appendEntry(TermEntry.SysMsg(uid(), "⏹ ejecución interrumpida — conexión cancelada", isError = true))
         _state.update { it.copy(busy = false) }
         syncBgServiceIdle()
@@ -1322,8 +1479,11 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                     val payload = JSONObject().put("command", extCmd.cmd).put("input", arg).put("workspace", diag.workspaceDir)
                     val res = extensionStore.executeTarget(extCmd.actionType, extCmd.payload, payload, diag, _state.value.launchPlan)
                     val ok = res.isSuccess
-                    val out = res.getOrElse { it.message ?: "error" }
-                    updateToolBlock(toolId, ok, if (ok) "✔ ext" else "✖ error", out, "", System.currentTimeMillis() - start)
+                    val rawOut = res.getOrElse { it.message ?: "error" }
+                    val uiOps = if (ok) extensionStore.parseUiOpsFromOutput(ext.id, ext.name, rawOut) else null
+                    val displayOut = uiOps?.textOutput ?: rawOut
+                    updateToolBlock(toolId, ok, if (ok) "✔ ext" else "✖ error", displayOut, "", System.currentTimeMillis() - start)
+                    if (uiOps != null) applyExtensionUiOps(ext.id, ext.name, uiOps)
                     if (ok) PiSoundSynth.chime() else PiSoundSynth.err()
                 }
                 "http" -> {
@@ -1334,8 +1494,28 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                     val payload = JSONObject().put("command", extCmd.cmd).put("input", arg)
                     val res = extensionStore.executeTarget("http", extCmd.payload, payload, diag, _state.value.launchPlan)
                     val ok = res.isSuccess
-                    val out = res.getOrElse { it.message ?: "error" }
-                    updateToolBlock(toolId, ok, if (ok) "✔ http" else "✖ error", out, "", System.currentTimeMillis() - start)
+                    val rawOut = res.getOrElse { it.message ?: "error" }
+                    val uiOps = if (ok) extensionStore.parseUiOpsFromOutput(ext.id, ext.name, rawOut) else null
+                    val displayOut = uiOps?.textOutput ?: rawOut
+                    updateToolBlock(toolId, ok, if (ok) "✔ http" else "✖ error", displayOut, "", System.currentTimeMillis() - start)
+                    if (uiOps != null) applyExtensionUiOps(ext.id, ext.name, uiOps)
+                }
+                "builtin" -> {
+                    val diag = _state.value.envDiagnostics ?: return
+                    val payload = JSONObject().put("command", extCmd.cmd).put("input", arg).put("workspace", diag.workspaceDir)
+                    val res = extensionStore.executeTarget("builtin", extCmd.payload, payload, diag, _state.value.launchPlan)
+                    val ok = res.isSuccess
+                    val rawOut = res.getOrElse { it.message ?: "error" }
+                    val uiOps = if (ok) extensionStore.parseUiOpsFromOutput(ext.id, ext.name, rawOut) else null
+                    if (uiOps != null) {
+                        applyExtensionUiOps(ext.id, ext.name, uiOps)
+                        if (uiOps.card == null) {
+                            appendEntry(TermEntry.SysMsg(uid(), uiOps.textOutput ?: rawOut))
+                        }
+                    } else {
+                        appendEntry(TermEntry.SysMsg(uid(), rawOut, isError = !ok))
+                    }
+                    if (ok) PiSoundSynth.chime() else PiSoundSynth.err()
                 }
                 else -> appendEntry(TermEntry.SysMsg(uid(), "tipo de acción no soportado: ${extCmd.actionType}", isError = true))
             }
@@ -1465,6 +1645,39 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             "/grep" -> {
                 if (arg.isBlank()) appendEntry(TermEntry.SysMsg(uid(), "uso: /grep <texto>", isError = true))
                 else runLocalWorkspaceTool(JSONObject().put("tool", "grep_search").put("query", arg), "grep", arg)
+            }
+            "/web", "/search" -> {
+                if (arg.isBlank()) {
+                    appendEntry(TermEntry.SysMsg(uid(), "uso: /web <consulta> — busca en la web sin API key", isError = true))
+                } else {
+                    val toolId = uid()
+                    val start = System.currentTimeMillis()
+                    appendEntry(TermEntry.ToolBlock(toolId, ToolKind.READ, "⌕", "web_search", arg, "running", BadgeKind.RUN, rawOutput = "buscando en la web…", isOpen = true))
+                    val res = PiWebFetcher.search(arg, maxResults = 6)
+                    val out = if (res.ok && res.hits.isNotEmpty()) {
+                        buildString {
+                            appendLine("motor: ${res.engine} · ${res.hits.size} resultados para «${res.query}»")
+                            appendLine()
+                            res.hits.forEachIndexed { idx, hit ->
+                                appendLine("${idx + 1}. ${hit.title}")
+                                appendLine("   ${hit.url}")
+                                if (hit.snippet.isNotBlank()) appendLine("   ${hit.snippet}")
+                                appendLine()
+                            }
+                        }.trimEnd()
+                    } else {
+                        res.error ?: "sin resultados para «$arg»"
+                    }
+                    updateToolBlock(
+                        id = toolId,
+                        ok = res.ok,
+                        badge = if (res.ok) "✔ ${res.hits.size}" else "✖ error",
+                        output = out,
+                        diffText = "",
+                        durationMs = System.currentTimeMillis() - start
+                    )
+                    if (res.ok) PiSoundSynth.chime() else PiSoundSynth.err()
+                }
             }
             "/hotkeys" -> selectTab(PiTab.ATAJOS)
             "/changelog" -> {
@@ -1636,6 +1849,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         appendEntry(TermEntry.ThinkLine(id = thinkId, label = "conectando (SSE) con ${cfg.provider.label}…", done = false))
         val toolIdByCallId = mutableMapOf<String, String>()
         val streamEntryId = mutableMapOf<String, String>()
+        var todoCardId: String? = null
         val liveThinking = StringBuilder()
 
         val activeExts = _state.value.extensions.filter { it.enabled }
@@ -1680,9 +1894,26 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                         toolIdByCallId[ev.callId]?.let { entryId ->
                             updateToolBlock(entryId, ev.ok, ev.summaryBadge, ev.output, ev.diffText, ev.durationMs)
                         }
-                        if (ev.name == "write_file" || ev.name == "edit_file" || ev.name == "delete_file" || ev.name == "move_file") {
+                        if (ev.name == "write_file" || ev.name == "edit_file" || ev.name == "multi_edit" || ev.name == "delete_file" || ev.name == "move_file") {
                             _state.update { it.copy(checkpointCount = checkpointStore.count()) }
                         }
+                    }
+                    is AgentLoopEvent.TodoUpdated -> {
+                        val existingId = todoCardId
+                        if (existingId == null) {
+                            val newId = uid()
+                            todoCardId = newId
+                            appendEntry(TermEntry.TodoCard(id = newId, items = ev.items))
+                        } else {
+                            _state.update { st ->
+                                st.copy(entries = st.entries.map {
+                                    if (it is TermEntry.TodoCard && it.id == existingId) it.copy(items = ev.items) else it
+                                })
+                            }
+                        }
+                    }
+                    is AgentLoopEvent.ExtensionUiOpsEvent -> {
+                        applyExtensionUiOps(ev.extensionId, ev.extensionName, ev.ops)
                     }
                     is AgentLoopEvent.AssistantStreamStart -> {
                         val entryId = uid()
@@ -1719,7 +1950,8 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             requestPermission = { cmd, isRealShell ->
                 if (_state.value.mode == PiMode.BUILD && !isRealShell) PermDecision.ALLOW
                 else awaitPermission(cmd, isRealShell = isRealShell)
-            }
+            },
+            requestQuestion = { q, opts -> awaitQuestion(q, opts) }
         )
 
         updateThink(thinkId, "${cfg.provider.label} · ${cfg.model}", true)
@@ -1781,6 +2013,15 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         return deferred.await()
     }
 
+    private suspend fun awaitQuestion(question: String, options: List<String>): String {
+        val id = uid()
+        val deferred = CompletableDeferred<String>()
+        pendingQuestionId = id
+        pendingQuestionDeferred = deferred
+        appendEntry(TermEntry.QuestionPrompt(id = id, question = question, options = options, answer = null))
+        return deferred.await()
+    }
+
     private fun appendEntry(entry: TermEntry) {
         _state.update { it.copy(entries = it.entries + entry) }
     }
@@ -1794,6 +2035,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             PaletteAction("open_sessions", "◫", "Sesiones & importar carpeta", "multi") { setSessionsDialogOpen(true) },
             PaletteAction("open_mcp", "⚡", "Servidores MCP", "/mcp") { setMcpDialogOpen(true, initialTab = 0) },
             PaletteAction("open_ext", "⚡", "Extensiones Pi", "/extensions") { setMcpDialogOpen(true, initialTab = 1) },
+            PaletteAction("install_bansos", "⚡", "Instalar / abrir pi-bansos", "/bansos") { installPiBansosExtension() },
             PaletteAction("reload_ext", "↻", "Recargar extensiones & skills", "/reload") { reloadExtensionsAndContext() },
             PaletteAction("cmd_tree", "⑂", "Árbol de sesión & fork", "/tree") { submit("/tree") },
             PaletteAction("cmd_thinking", "◉", "Ciclar razonamiento (/thinking)", _state.value.providerConfig.thinkingLevel) {

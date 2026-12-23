@@ -211,6 +211,21 @@ class PiSessionStore(context: Context) {
                     is TermEntry.AgentMsg -> appendLine("## Pi\n\n${e.markdown}\n")
                     is TermEntry.ToolBlock -> appendLine("### [${e.name}] ${e.detail} (${e.badgeText})\n```\n${e.rawOutput.take(2000)}\n```\n")
                     is TermEntry.CompactNote -> appendLine("> ${e.summary}\n")
+                    is TermEntry.TodoCard -> {
+                        appendLine("### Plan de tareas")
+                        e.items.forEach { t -> appendLine("- [${t.status}] ${t.content}") }
+                        appendLine()
+                    }
+                    is TermEntry.QuestionPrompt -> {
+                        appendLine("### Pregunta de Pi\n${e.question}")
+                        if (!e.answer.isNullOrBlank()) appendLine("> Respuesta: ${e.answer}\n")
+                    }
+                    is TermEntry.ExtensionUiCard -> {
+                        appendLine("### [${e.extensionName}] ${e.title}")
+                        if (e.body.isNotBlank()) appendLine(e.body)
+                        e.rows.forEach { r -> appendLine("- **${r.label}**: ${r.value}") }
+                        appendLine()
+                    }
                     else -> Unit
                 }
             }
@@ -243,6 +258,32 @@ class PiSessionStore(context: Context) {
                 .put("dur", entry.duration)
                 .put("raw", entry.rawOutput.take(4000))
                 .put("diffs", diffs)
+        }
+        is TermEntry.TodoCard -> {
+            val arr = JSONArray()
+            entry.items.forEach { t ->
+                arr.put(JSONObject().put("id", t.id).put("c", t.content).put("s", t.status))
+            }
+            JSONObject().put("t", "todo").put("id", entry.id).put("items", arr)
+        }
+        is TermEntry.QuestionPrompt -> {
+            JSONObject().put("t", "question").put("id", entry.id)
+                .put("q", entry.question)
+                .put("opts", JSONArray(entry.options))
+                .put("ans", entry.answer ?: "")
+        }
+        is TermEntry.ExtensionUiCard -> {
+            val rowsArr = JSONArray().apply {
+                entry.rows.forEach { r -> put(JSONObject().put("l", r.label).put("v", r.value).put("a", r.accent)) }
+            }
+            val actsArr = JSONArray().apply {
+                entry.actions.forEach { a -> put(JSONObject().put("l", a.label).put("c", a.cmd).put("a", a.accent)) }
+            }
+            JSONObject().put("t", "ext_ui").put("id", entry.id)
+                .put("eid", entry.extensionId).put("ename", entry.extensionName)
+                .put("title", entry.title).put("sub", entry.subtitle)
+                .put("badge", entry.badge).put("acc", entry.accent)
+                .put("body", entry.body).put("rows", rowsArr).put("acts", actsArr)
         }
         else -> null
     }
@@ -283,6 +324,46 @@ class PiSessionStore(context: Context) {
                     rawOutput = raw,
                     copyPayload = raw,
                     isOpen = false
+                )
+            }
+            "todo" -> {
+                val arr = o.optJSONArray("items") ?: JSONArray()
+                val items = (0 until arr.length()).map { i ->
+                    val itObj = arr.getJSONObject(i)
+                    TodoItem(itObj.optString("id"), itObj.optString("c"), itObj.optString("s", "pending"))
+                }
+                TermEntry.TodoCard(o.optString("id"), items)
+            }
+            "question" -> {
+                val optsArr = o.optJSONArray("opts") ?: JSONArray()
+                val opts = (0 until optsArr.length()).map { i -> optsArr.optString(i) }.filter { it.isNotBlank() }
+                TermEntry.QuestionPrompt(
+                    id = o.optString("id"),
+                    question = o.optString("q"),
+                    options = opts,
+                    answer = o.optString("ans").takeIf { it.isNotBlank() }
+                )
+            }
+            "ext_ui" -> {
+                val rowsArr = o.optJSONArray("rows") ?: JSONArray()
+                val rows = (0 until rowsArr.length()).mapNotNull { i ->
+                    rowsArr.optJSONObject(i)?.let { r -> PiExtWidgetRow(r.optString("l"), r.optString("v"), r.optString("a", "pri")) }
+                }
+                val actsArr = o.optJSONArray("acts") ?: JSONArray()
+                val acts = (0 until actsArr.length()).mapNotNull { i ->
+                    actsArr.optJSONObject(i)?.let { a -> PiExtWidgetAction(a.optString("l"), a.optString("c"), a.optString("a", "pri")) }
+                }
+                TermEntry.ExtensionUiCard(
+                    id = o.optString("id"),
+                    extensionId = o.optString("eid"),
+                    extensionName = o.optString("ename"),
+                    title = o.optString("title"),
+                    subtitle = o.optString("sub"),
+                    badge = o.optString("badge"),
+                    accent = o.optString("acc", "pri"),
+                    body = o.optString("body"),
+                    rows = rows,
+                    actions = acts
                 )
             }
             else -> null

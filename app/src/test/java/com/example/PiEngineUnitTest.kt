@@ -10,6 +10,8 @@ import com.example.engine.PiProvider
 import com.example.engine.PiWebFetcher
 import com.example.engine.RootfsInstaller
 import com.example.engine.Vt100TerminalBuffer
+import com.example.ui.components.MdBlock
+import com.example.ui.components.parseMarkdownBlocks
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -155,7 +157,7 @@ class PiEngineUnitTest {
             "/new", "/resume", "/name", "/model", "/thinking", "/tree", "/fork",
             "/copy", "/export", "/share", "/reload", "/settings", "/hotkeys",
             "/changelog", "/compact", "/undo", "/diff", "/cost", "/extensions",
-            "/mcp", "/skills", "/pty", "/find", "/grep", "/ls", "/read",
+            "/mcp", "/skills", "/pty", "/find", "/grep", "/web", "/ls", "/read",
             "/git", "/clone", "/sh", "/linux", "/backend", "/env", "/theme",
             "/clear", "/help"
         )
@@ -185,5 +187,85 @@ class PiEngineUnitTest {
         } finally {
             ws.deleteRecursively()
         }
+    }
+
+    @Test
+    fun markdownParser_parsesFencedCodeBlocksHeadingsQuotesAndUnclosedStreamFences() {
+        val md = """
+            # Título
+            > Nota importante
+            ```kotlin
+            fun greet() = "hola"
+            ```
+            - primer punto
+            ```rust
+            fn streaming_now() {
+        """.trimIndent()
+
+        val blocks = parseMarkdownBlocks(md)
+        assertTrue(blocks[0] is MdBlock.Heading)
+        assertEquals(1, (blocks[0] as MdBlock.Heading).level)
+        assertTrue(blocks[1] is MdBlock.Quote)
+        assertTrue(blocks[2] is MdBlock.CodeFence)
+        val kotlinFence = blocks[2] as MdBlock.CodeFence
+        assertEquals("kotlin", kotlinFence.lang)
+        assertTrue(kotlinFence.closed)
+        assertEquals("fun greet() = \"hola\"", kotlinFence.code)
+        assertTrue(blocks[3] is MdBlock.Bullet)
+        assertTrue(blocks[4] is MdBlock.CodeFence)
+        val rustFence = blocks[4] as MdBlock.CodeFence
+        assertEquals("rust", rustFence.lang)
+        assertFalse(rustFence.closed)
+    }
+
+    @Test
+    fun friendlyHttpError_includesHelpfulHintsAndPreservesRetryPrefix() {
+        val e401 = PiAgentClient.friendlyHttpError(401, "invalid x-api-key")
+        assertTrue(e401.startsWith("HTTP 401:"))
+        assertTrue(e401.contains("/provider"))
+
+        val e429 = PiAgentClient.friendlyHttpError(429, "rate_limit_exceeded")
+        assertTrue(e429.startsWith("HTTP 429:"))
+    }
+
+    @Test
+    fun webFetcher_extractTargetUrl_and_parseDuckDuckGoHtml_filtersSsrf() {
+        val decoded = PiWebFetcher.extractTargetUrl("//duckduckgo.com/l/?uddg=https%3A%2F%2Fkotlinlang.org%2Fdocs&rut=abc")
+        assertEquals("https://kotlinlang.org/docs", decoded)
+        assertEquals("https://rust-lang.org/tools", PiWebFetcher.extractTargetUrl("https://rust-lang.org/tools"))
+
+        val html = """
+            <div class="result">
+              <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fkotlinlang.org%2Fdocs">Kotlin <b>Docs</b></a>
+              <a class="result__snippet">Documentación oficial de Kotlin &amp; coroutines.</a>
+            </div>
+            <div class="result">
+              <a class="result__a" href="//duckduckgo.com/l/?uddg=http%3A%2F%2F127.0.0.1%2Fadmin">Local Admin</a>
+              <a class="result__snippet">Debe ser bloqueado por SSRF.</a>
+            </div>
+        """.trimIndent()
+
+        val hits = PiWebFetcher.parseDuckDuckGoHtml(html, limit = 5)
+        assertEquals(1, hits.size)
+        assertEquals("Kotlin Docs", hits[0].title)
+        assertEquals("https://kotlinlang.org/docs", hits[0].url)
+        assertTrue(hits[0].snippet.contains("Documentación oficial de Kotlin & coroutines."))
+    }
+
+    @Test
+    fun bansosProvider_isKeylessAndFree_and_extensionDeclaresCommandsToolsAndUi() {
+        assertFalse(PiProvider.BANSOS.requiresKey)
+        assertEquals(0.0, PiPricing.calculateCostUsd(PiProvider.BANSOS, "auto", 200_000, 50_000), 0.00001)
+
+        val item = com.example.engine.PiBansosExtension.buildExtensionItem()
+        assertEquals("ext_pi_bansos", item.id)
+        assertEquals("pi-bansos", item.name)
+        assertTrue(item.commands.any { it.cmd == "/bansos" && it.actionType == "builtin" })
+        assertTrue(item.commands.any { it.cmd == "/bansos-models" })
+        assertTrue(item.commands.any { it.cmd == "/bansos-use" })
+        assertTrue(item.tools.any { it.exposedName == "ext_bansos_status" })
+        assertTrue(item.tools.any { it.exposedName == "ext_bansos_models" })
+        assertTrue(item.ui.statusPills.isNotEmpty())
+        assertTrue(item.ui.widgets.isNotEmpty())
     }
 }

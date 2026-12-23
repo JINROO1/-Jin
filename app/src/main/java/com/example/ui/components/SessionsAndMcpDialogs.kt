@@ -288,6 +288,7 @@ fun McpAndSkillsDialog(
     onRefreshMcpTools: () -> Unit,
     onImportExtension: () -> Unit,
     onAddQuickExtension: (name: String, desc: String, slashCmd: String, actionType: String, payload: String, systemPrompt: String) -> Unit,
+    onInstallPiBansos: () -> Unit = {},
     onInstallSampleExtension: () -> Unit,
     onToggleExtension: (String, Boolean) -> Unit,
     onDeleteExtension: (String) -> Unit,
@@ -488,6 +489,40 @@ fun McpAndSkillsDialog(
                     ) {
                         Text("↻ /reload", fontFamily = JetBrainsMonoFamily, fontSize = 10.5.sp, color = palette.pri, maxLines = 1, softWrap = false)
                     }
+                }
+                val bansosInstalled = extensions.any { it.id == "ext_pi_bansos" }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (bansosInstalled) palette.accents.green.copy(alpha = 0.14f) else palette.accents.cyan.copy(alpha = 0.16f))
+                        .border(
+                            1.dp,
+                            if (bansosInstalled) palette.accents.green.copy(alpha = 0.65f) else palette.accents.cyan.copy(alpha = 0.65f),
+                            RoundedCornerShape(8.dp)
+                        )
+                        .clickable {
+                            onInstallPiBansos()
+                            onDismiss()
+                        }
+                        .testTag("ext_install_bansos_btn")
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (bansosInstalled) {
+                            "✔ pi-bansos instalado (reinstalar / abrir /bansos)"
+                        } else {
+                            "⚡ instalar extensión pi-bansos completa (router + UI)"
+                        },
+                        fontFamily = JetBrainsMonoFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 10.5.sp,
+                        color = if (bansosInstalled) palette.accents.green else palette.accents.cyan,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
                 Box(
                     modifier = Modifier

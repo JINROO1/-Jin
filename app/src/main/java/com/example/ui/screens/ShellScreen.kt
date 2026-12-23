@@ -181,7 +181,9 @@ fun ShellScreen(
                             fontFamily = JetBrainsMonoFamily,
                             fontSize = 10.5.sp,
                             fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                            color = if (isSelected) palette.priBright else palette.dim
+                            color = if (isSelected) palette.priBright else palette.dim,
+                            maxLines = 1,
+                            softWrap = false
                         )
                         if (ptyTabs.size > 1) {
                             Text(
@@ -276,7 +278,9 @@ fun ShellScreen(
                         fontFamily = JetBrainsMonoFamily,
                         fontSize = 11.sp,
                         fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
-                        color = if (active) palette.pri else if (locked) palette.accents.amber else palette.dim
+                        color = if (active) palette.pri else if (locked) palette.accents.amber else palette.dim,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }
@@ -343,11 +347,35 @@ fun ShellScreen(
                     Text("MOUSE", fontFamily = JetBrainsMonoFamily, fontSize = 9.sp, color = palette.accents.amber)
                 }
             }
+            if (kotlin.math.abs(fontZoom - 1f) > 0.03f) {
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(palette.surface)
+                        .border(1.dp, palette.pri.copy(alpha = 0.4f), RoundedCornerShape(5.dp))
+                        .clickable { fontZoom = 1f }
+                        .testTag("pty_zoom_reset_chip")
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "${(fontZoom * 100).toInt()}%",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 9.5.sp,
+                        color = palette.pri,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
             Text(
                 text = "${ptyState.cols}×${ptyState.rows}",
                 fontFamily = JetBrainsMonoFamily,
                 fontSize = 10.sp,
-                color = palette.faint
+                color = palette.faint,
+                maxLines = 1,
+                softWrap = false
             )
         }
 
@@ -480,7 +508,9 @@ fun ShellScreen(
                         fontFamily = JetBrainsMonoFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 11.sp,
-                        color = if (label == "^C") palette.accents.red else palette.pri
+                        color = if (label == "^C") palette.accents.red else palette.pri,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }
@@ -603,6 +633,6 @@ private fun PtyHeaderBtn(label: String, color: Color, tag: String, onClick: () -
             .padding(horizontal = 9.dp, vertical = 5.dp),
         contentAlignment = Alignment.Center
     ) {
-        Text(label, fontFamily = JetBrainsMonoFamily, fontSize = 11.sp, color = color)
+        Text(label, fontFamily = JetBrainsMonoFamily, fontSize = 11.sp, color = color, maxLines = 1, softWrap = false)
     }
 }

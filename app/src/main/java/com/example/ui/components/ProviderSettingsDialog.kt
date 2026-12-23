@@ -28,6 +28,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,15 +49,19 @@ import com.example.engine.PiProviderConfig
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.PiTheme
 
+import kotlinx.coroutines.launch
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ProviderSettingsDialog(
     initialConfig: PiProviderConfig,
     hasStoredKeyFor: (PiProvider) -> Boolean,
     onSave: (PiProviderConfig, String?) -> Unit,
+    onTestConnection: (suspend (PiProviderConfig, String?) -> Result<String>)? = null,
     onDismiss: () -> Unit
 ) {
     val palette = PiTheme.palette
+    val scope = rememberCoroutineScope()
     var provider by remember(initialConfig) { mutableStateOf(initialConfig.provider) }
     var model by remember(initialConfig) { mutableStateOf(initialConfig.model) }
     var baseUrl by remember(initialConfig) { mutableStateOf(initialConfig.baseUrl) }
@@ -65,6 +70,8 @@ fun ProviderSettingsDialog(
     var systemPrompt by remember(initialConfig) { mutableStateOf(initialConfig.customSystemPrompt) }
     var apiKeyInput by remember(provider) { mutableStateOf("") }
     var showKey by remember { mutableStateOf(false) }
+    var testing by remember { mutableStateOf(false) }
+    var testFeedback by remember(provider) { mutableStateOf<Pair<Boolean, String>?>(null) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -306,6 +313,24 @@ fun ProviderSettingsDialog(
                 )
             }
 
+            testFeedback?.let { (ok, msg) ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background((if (ok) palette.accents.green else palette.accents.red).copy(alpha = 0.12f))
+                        .border(1.dp, (if (ok) palette.accents.green else palette.accents.red).copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                ) {
+                    Text(
+                        text = msg,
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 11.sp,
+                        color = if (ok) palette.accents.green else palette.accents.red
+                    )
+                }
+            }
+
             Spacer(Modifier.height(2.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -321,7 +346,50 @@ fun ProviderSettingsDialog(
                         .padding(vertical = 10.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text("cancelar", fontFamily = JetBrainsMonoFamily, fontSize = 12.sp, color = palette.dim)
+                    Text("cancelar", fontFamily = JetBrainsMonoFamily, fontSize = 12.sp, color = palette.dim, maxLines = 1, softWrap = false)
+                }
+                if (onTestConnection != null) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(palette.surface)
+                            .border(1.dp, palette.accents.cyan.copy(alpha = 0.55f), RoundedCornerShape(9.dp))
+                            .clickable(enabled = !testing) {
+                                testing = true
+                                testFeedback = null
+                                val cfg = PiProviderConfig(
+                                    provider = provider,
+                                    model = model.trim().ifBlank { provider.defaultModel },
+                                    baseUrl = baseUrl.trim().ifBlank { provider.defaultBaseUrl },
+                                    executeShellInRootfs = useRootfs,
+                                    customSystemPrompt = systemPrompt.trim(),
+                                    thinkingLevel = thinkingLevel
+                                )
+                                scope.launch {
+                                    val res = onTestConnection(cfg, apiKeyInput.takeIf { it.isNotBlank() })
+                                    testing = false
+                                    testFeedback = res.fold(
+                                        onSuccess = { true to it },
+                                        onFailure = { false to "✖ ${it.message ?: "error de conexión"}" }
+                                    )
+                                }
+                            }
+                            .testTag("provider_test_button")
+                            .padding(vertical = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (testing) "probando…" else "⚡ probar",
+                            fontFamily = JetBrainsMonoFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            color = palette.accents.cyan,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                 }
                 Box(
                     modifier = Modifier
@@ -351,7 +419,9 @@ fun ProviderSettingsDialog(
                         fontFamily = JetBrainsMonoFamily,
                         fontWeight = FontWeight.Bold,
                         fontSize = 12.sp,
-                        color = palette.bg0
+                        color = palette.bg0,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }

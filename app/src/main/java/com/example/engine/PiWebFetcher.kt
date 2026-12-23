@@ -4,10 +4,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.URI
+import java.net.URLDecoder
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 /**
@@ -31,6 +35,20 @@ object PiWebFetcher {
         val statusCode: Int = 0,
         val contentType: String = "",
         val body: String = "",
+        val error: String? = null
+    )
+
+    data class SearchHit(
+        val title: String,
+        val url: String,
+        val snippet: String
+    )
+
+    data class SearchResult(
+        val ok: Boolean,
+        val query: String,
+        val engine: String,
+        val hits: List<SearchHit> = emptyList(),
         val error: String? = null
     )
 
@@ -166,4 +184,157 @@ object PiWebFetcher {
             .replace(Regex("\\n{3,}"), "\n\n")
             .trim()
     }
+
+    suspend fun search(rawQuery: String, maxResults: Int = 6): SearchResult = withContext(Dispatchers.IO) {
+        val query = rawQuery.trim()
+        if (query.isEmpty()) {
+            return@withContext SearchResult(ok = false, query = "", engine = "none", error = "consulta vacía")
+        }
+        val limit = maxResults.coerceIn(1, 12)
+        val encoded = URLEncoder.encode(query, Charsets.UTF_8.name())
+
+        // 1) Búsqueda web directa vía DuckDuckGo HTML (sin API key)
+        val ddgHits = runCatching {
+            val req = Request.Builder()
+                .url("https://html.duckduckgo.com/html/?q=$encoded")
+                .header("User-Agent", "Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 (KHTML, like Gecko) Mobile Safari/537.36")
+                .header("Accept", "text/html,application/xhtml+xml")
+                .header("Accept-Language", "es-ES,es;q=0.9,en;q=0.8")
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) emptyList()
+                else {
+                    val html = resp.body?.string().orEmpty().take(512 * 1024)
+                    parseDuckDuckGoHtml(html, limit)
+                }
+            }
+        }.getOrDefault(emptyList())
+
+        if (ddgHits.isNotEmpty()) {
+            return@withContext SearchResult(ok = true, query = query, engine = "duckduckgo", hits = ddgHits)
+        }
+
+        // 2) Fallback: DuckDuckGo Instant Answer JSON + Wikipedia OpenSearch API
+        val combinedFallback = mutableListOf<SearchHit>()
+        runCatching {
+            val ddgApiReq = Request.Builder()
+                .url("https://api.duckduckgo.com/?q=$encoded&format=json&no_html=1&skip_disambig=1")
+                .header("User-Agent", "PiTerminal-Android/1.0")
+                .build()
+            client.newCall(ddgApiReq).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val j = JSONObject(resp.body?.string().orEmpty())
+                    val abs = j.optString("AbstractText").trim()
+                    val absUrl = j.optString("AbstractURL").trim()
+                    val heading = j.optString("Heading").trim()
+                    if (abs.isNotEmpty() && absUrl.isNotEmpty() && validatePublicUrl(absUrl) == null) {
+                        combinedFallback += SearchHit(heading.ifBlank { query }, absUrl, abs.take(280))
+                    }
+                    val topics = j.optJSONArray("RelatedTopics") ?: JSONArray()
+                    for (i in 0 until topics.length()) {
+                        if (combinedFallback.size >= limit) break
+                        val item = topics.optJSONObject(i) ?: continue
+                        val text = item.optString("Text").trim()
+                        val firstUrl = item.optString("FirstURL").trim()
+                        if (text.isNotEmpty() && firstUrl.isNotEmpty() && validatePublicUrl(firstUrl) == null) {
+                            combinedFallback += SearchHit(text.substringBefore(" - ").take(90), firstUrl, text.take(240))
+                        }
+                    }
+                }
+            }
+        }
+        if (combinedFallback.size < limit) {
+            runCatching {
+                val wikiReq = Request.Builder()
+                    .url("https://es.wikipedia.org/w/api.php?action=opensearch&limit=$limit&namespace=0&format=json&search=$encoded")
+                    .header("User-Agent", "PiTerminal-Android/1.0")
+                    .build()
+                client.newCall(wikiReq).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val arr = JSONArray(resp.body?.string().orEmpty())
+                        val titles = arr.optJSONArray(1) ?: JSONArray()
+                        val descs = arr.optJSONArray(2) ?: JSONArray()
+                        val urls = arr.optJSONArray(3) ?: JSONArray()
+                        for (i in 0 until titles.length()) {
+                            if (combinedFallback.size >= limit) break
+                            val u = urls.optString(i).trim()
+                            if (u.isNotEmpty() && validatePublicUrl(u) == null && combinedFallback.none { it.url == u }) {
+                                combinedFallback += SearchHit(
+                                    title = titles.optString(i),
+                                    url = u,
+                                    snippet = descs.optString(i).ifBlank { "Artículo de Wikipedia" }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (combinedFallback.isNotEmpty()) {
+            return@withContext SearchResult(ok = true, query = query, engine = "ddg-api/wikipedia", hits = combinedFallback)
+        }
+        SearchResult(ok = false, query = query, engine = "duckduckgo", error = "sin resultados o búsqueda bloqueada temporalmente")
+    }
+
+    internal fun parseDuckDuckGoHtml(html: String, limit: Int = 6): List<SearchHit> {
+        if (html.isBlank()) return emptyList()
+        val linkRegex = Regex(
+            """(?is)<a[^>]*class=["'][^"']*result__a[^"']*["'][^>]*href=["']([^"']+)["'][^>]*>(.*?)</a>"""
+        )
+        val snippetRegex = Regex(
+            """(?is)<(?:a|div)[^>]*class=["'][^"']*result__snippet[^"']*["'][^>]*>(.*?)</(?:a|div)>"""
+        )
+        val linkMatches = linkRegex.findAll(html).toList()
+        if (linkMatches.isEmpty()) return emptyList()
+
+        val hits = mutableListOf<SearchHit>()
+        for (idx in linkMatches.indices) {
+            if (hits.size >= limit) break
+            val m = linkMatches[idx]
+            val rawHref = decodeHtmlEntities(m.groupValues[1].trim())
+            val resolvedUrl = extractTargetUrl(rawHref) ?: continue
+            if (validatePublicUrl(resolvedUrl) != null) continue
+            val title = stripHtml(m.groupValues[2]).trim()
+            if (title.isBlank()) continue
+
+            val blockStart = m.range.last + 1
+            val blockEnd = if (idx + 1 < linkMatches.size) linkMatches[idx + 1].range.first else minOf(html.length, blockStart + 2500)
+            val slice = if (blockStart < blockEnd) html.substring(blockStart, blockEnd) else ""
+            val snippet = snippetRegex.find(slice)?.let { stripHtml(it.groupValues[1]).trim() }.orEmpty()
+
+            if (hits.none { it.url == resolvedUrl }) {
+                hits += SearchHit(title = title.take(140), url = resolvedUrl, snippet = snippet.take(320))
+            }
+        }
+        return hits
+    }
+
+    internal fun extractTargetUrl(rawHref: String): String? {
+        if (rawHref.isBlank()) return null
+        val normalized = when {
+            rawHref.startsWith("//") -> "https:$rawHref"
+            rawHref.startsWith("/") -> "https://duckduckgo.com$rawHref"
+            else -> rawHref
+        }
+        val uri = runCatching { URI(normalized) }.getOrNull() ?: return null
+        val query = uri.rawQuery
+        if (!query.isNullOrBlank()) {
+            query.split("&").forEach { param ->
+                val parts = param.split("=", limit = 2)
+                if (parts.size == 2 && parts[0] == "uddg") {
+                    val decoded = runCatching { URLDecoder.decode(parts[1], Charsets.UTF_8.name()) }.getOrNull()
+                    if (!decoded.isNullOrBlank()) return decoded
+                }
+            }
+        }
+        return if (normalized.startsWith("http://") || normalized.startsWith("https://")) normalized else null
+    }
+
+    private fun decodeHtmlEntities(text: String): String =
+        text.replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
 }

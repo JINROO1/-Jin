@@ -80,11 +80,16 @@ import com.example.ui.components.BrailleSpinner
 import com.example.ui.components.CompactNoteView
 import com.example.ui.components.CostCardView
 import com.example.ui.components.CrtScreenOverlay
+import com.example.ui.components.ExtensionUiCardView
+import com.example.ui.components.ExtensionWidgetsStrip
 import com.example.ui.components.HelpCardView
 import com.example.ui.components.PermissionCard
 import com.example.ui.components.PiBannerView
+import com.example.ui.components.QuestionPromptCard
 import com.example.ui.components.RichMarkdownBlock
+import com.example.ui.components.TodoCardView
 import com.example.ui.components.ToolBlockCard
+import com.example.ui.components.extAccentColor
 import com.example.ui.components.rememberCrtFlickerAlpha
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.PiTheme
@@ -103,6 +108,8 @@ fun TerminalScreen(
     onCopy: (String, String) -> Unit,
     onToggleMode: () -> Unit,
     onCycleModel: () -> Unit,
+    onCycleThinking: () -> Unit = {},
+    onOpenProvider: () -> Unit = {},
     onOpenPalette: () -> Unit,
     onOpenConsole: () -> Unit,
     onOpenSessions: () -> Unit,
@@ -116,6 +123,9 @@ fun TerminalScreen(
     onRegenerateLast: () -> Unit,
     onRevertLastEdit: () -> Unit,
     onEditUserMessage: (String, String) -> Unit = { _, _ -> },
+    onAnswerQuestion: (String, String) -> Unit = { _, _ -> },
+    onExtensionAction: (String) -> Unit = {},
+    onDismissExtensionWidget: (String, String) -> Unit = { _, _ -> },
     showConsoleButton: Boolean,
     modifier: Modifier = Modifier
 ) {
@@ -270,6 +280,13 @@ fun TerminalScreen(
                     .fillMaxSize()
                     .alpha(flickerAlpha)
             ) {
+                AnimatedVisibility(visible = state.extWidgets.isNotEmpty() && !imeVisible) {
+                    ExtensionWidgetsStrip(
+                        widgets = state.extWidgets,
+                        onAction = onExtensionAction,
+                        onDismissWidget = onDismissExtensionWidget
+                    )
+                }
                 // Lista de mensajes
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     LazyColumn(
@@ -291,6 +308,8 @@ fun TerminalScreen(
                                 is TermEntry.AgentMsg -> AgentMessageRow(
                                     entry = entry,
                                     isLatest = entry.id == lastAgentId && !state.busy,
+                                    onCopy = { onCopy("respuesta", entry.markdown) },
+                                    onCopyCode = onCopy,
                                     onFork = { onForkFromEntry(entry.id) },
                                     onRegenerate = onRegenerateLast
                                 )
@@ -309,6 +328,15 @@ fun TerminalScreen(
                                 is TermEntry.HelpCard -> HelpCardView(entry)
                                 is TermEntry.CostCard -> CostCardView(entry)
                                 is TermEntry.CompactNote -> CompactNoteView(entry)
+                                is TermEntry.TodoCard -> TodoCardView(entry)
+                                is TermEntry.QuestionPrompt -> QuestionPromptCard(
+                                    entry = entry,
+                                    onAnswer = { ans -> onAnswerQuestion(entry.id, ans) }
+                                )
+                                is TermEntry.ExtensionUiCard -> ExtensionUiCardView(
+                                    entry = entry,
+                                    onAction = onExtensionAction
+                                )
                             }
                         }
                     }
@@ -351,6 +379,33 @@ fun TerminalScreen(
                             .padding(horizontal = 8.dp, vertical = 1.dp),
                         horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
+                        if (!state.providerKeyReady) {
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clickable(onClick = onOpenProvider)
+                                    .testTag("quick_setup_api_chip"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(99.dp))
+                                        .background(palette.accents.amber.copy(alpha = 0.16f))
+                                        .border(1.dp, palette.accents.amber.copy(alpha = 0.65f), RoundedCornerShape(99.dp))
+                                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                                ) {
+                                    Text(
+                                        text = "⚙ configurar API",
+                                        fontFamily = JetBrainsMonoFamily,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = palette.accents.amber,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
                         val quickPrompts = listOf(
                             "/help",
                             "/model",
@@ -642,16 +697,22 @@ fun TerminalScreen(
                             .clickable(onClick = onCycleModel)
                             .padding(vertical = 4.dp)
                     )
-                    if (state.providerConfig.thinkingLevel != "off") {
-                        Text(
-                            text = "think:${state.providerConfig.thinkingLevel}",
-                            fontFamily = JetBrainsMonoFamily,
-                            fontSize = 10.sp,
-                            color = palette.accents.cyan,
-                            maxLines = 1,
-                            softWrap = false
-                        )
-                    }
+                    val thinkLvl = state.providerConfig.thinkingLevel.ifBlank { "off" }
+                    val thinkActive = thinkLvl != "off"
+                    Text(
+                        text = "think:$thinkLvl",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 10.sp,
+                        fontWeight = if (thinkActive) FontWeight.Bold else FontWeight.Normal,
+                        color = if (thinkActive) palette.accents.cyan else palette.faint,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clickable(onClick = onCycleThinking)
+                            .testTag("status_thinking_pill")
+                            .padding(vertical = 4.dp)
+                    )
                     Text(
                         text = "main*",
                         fontFamily = JetBrainsMonoFamily,
@@ -660,6 +721,32 @@ fun TerminalScreen(
                         maxLines = 1,
                         softWrap = false
                     )
+                    state.extStatusPills.forEach { pill ->
+                        val pColor = extAccentColor(pill.accent, palette)
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(pColor.copy(alpha = 0.14f))
+                                .border(1.dp, pColor.copy(alpha = 0.5f), RoundedCornerShape(6.dp))
+                                .clickable(enabled = !pill.onClickCmd.isNullOrBlank()) {
+                                    pill.onClickCmd?.let(onExtensionAction)
+                                }
+                                .testTag("ext_status_pill_${pill.id}")
+                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "${pill.icon} ${pill.label}".trim(),
+                                fontFamily = JetBrainsMonoFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.sp,
+                                color = pColor,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
                     if (state.busy) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -896,6 +983,8 @@ private fun UserMessageRow(
 private fun AgentMessageRow(
     entry: TermEntry.AgentMsg,
     isLatest: Boolean = false,
+    onCopy: () -> Unit = {},
+    onCopyCode: ((String, String) -> Unit)? = null,
     onFork: () -> Unit = {},
     onRegenerate: () -> Unit = {}
 ) {
@@ -906,26 +995,49 @@ private fun AgentMessageRow(
     ) {
         Text("π", color = palette.pri, fontFamily = JetBrainsMonoFamily, fontWeight = FontWeight.Bold, fontSize = 14.sp)
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            RichMarkdownBlock(markdown = entry.markdown, isStreaming = entry.isStreaming)
+            RichMarkdownBlock(
+                markdown = entry.markdown,
+                isStreaming = entry.isStreaming,
+                onCopyCode = onCopyCode
+            )
             if (!entry.isStreaming) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.padding(top = 2.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .horizontalScroll(rememberScrollState())
+                        .padding(top = 2.dp)
                 ) {
                     if (!entry.meta.isNullOrBlank()) {
                         Text(
                             text = entry.meta,
                             fontFamily = JetBrainsMonoFamily,
                             fontSize = 10.sp,
-                            color = palette.faint
+                            color = palette.faint,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
+                    Text(
+                        text = "⧉ copiar",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 10.sp,
+                        color = palette.dim,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clickable(onClick = onCopy)
+                            .testTag("agent_copy_btn")
+                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                    )
                     Text(
                         text = "⑂ fork",
                         fontFamily = JetBrainsMonoFamily,
                         fontSize = 10.sp,
                         color = palette.dim,
+                        maxLines = 1,
+                        softWrap = false,
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .clickable(onClick = onFork)
@@ -938,6 +1050,8 @@ private fun AgentMessageRow(
                             fontFamily = JetBrainsMonoFamily,
                             fontSize = 10.sp,
                             color = palette.pri,
+                            maxLines = 1,
+                            softWrap = false,
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
                                 .clickable(onClick = onRegenerate)

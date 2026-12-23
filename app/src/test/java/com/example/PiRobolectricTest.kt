@@ -11,7 +11,10 @@ import com.example.engine.BadgeKind
 import com.example.engine.DiffLine
 import com.example.engine.DiffLineKind
 import com.example.engine.PiBackgroundService
+import com.example.engine.PiBansosExtension
 import com.example.engine.PiCheckpointStore
+import com.example.engine.PiExtWidgetAction
+import com.example.engine.PiExtWidgetRow
 import com.example.engine.PiExtensionStore
 import com.example.engine.PiKeyStore
 import com.example.engine.PiProvider
@@ -19,6 +22,7 @@ import com.example.engine.PiProviderConfig
 import com.example.engine.PiSessionStore
 import com.example.engine.PiSkillsStore
 import com.example.engine.TermEntry
+import com.example.engine.TodoItem
 import com.example.engine.ToolKind
 import com.example.ui.PiViewModel
 import kotlinx.coroutines.delay
@@ -289,5 +293,157 @@ class PiRobolectricTest {
         assertFalse(vm.state.value.busy)
         assertTrue(vm.state.value.entries.any { it is TermEntry.UserMsg && it.text == "hola pi" })
         assertTrue(vm.state.value.entries.any { it is TermEntry.SysMsg && it.isError })
+    }
+
+    @Test
+    fun viewModel_cycleThinking_cyclesAndPersists() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = PiViewModel(app)
+        val initial = vm.state.value.providerConfig.thinkingLevel
+        val order = listOf("off", "low", "medium", "high")
+        val expectedNext = order[(order.indexOf(initial).coerceAtLeast(0) + 1) % order.size]
+
+        vm.cycleThinking()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(expectedNext, vm.state.value.providerConfig.thinkingLevel)
+        assertEquals(expectedNext, PiKeyStore(app).loadProviderConfig().thinkingLevel)
+    }
+
+    @Test
+    fun sessionStore_roundTripsTodoCardAndQuestionPrompt() {
+        val store = PiSessionStore(appContext())
+        val sid = store.newSessionId()
+        val entries = listOf(
+            TermEntry.TodoCard(
+                id = "todo_1",
+                items = listOf(
+                    TodoItem("t1", "Analizar módulo", "completed"),
+                    TodoItem("t2", "Ejecutar pruebas", "in_progress")
+                )
+            ),
+            TermEntry.QuestionPrompt(
+                id = "q_1",
+                question = "¿Usar Rust JNI?",
+                options = listOf("Sí", "No"),
+                answer = "Sí"
+            )
+        )
+        store.saveSession(sid, emptyList(), entries, tokIn = 0, tokOut = 0, costUsd = 0.0)
+        val loaded = store.loadSession(sid)
+        assertNotNull(loaded)
+        assertEquals(2, loaded!!.entries.size)
+        val todo = loaded.entries[0] as TermEntry.TodoCard
+        assertEquals(2, todo.items.size)
+        assertEquals("completed", todo.items[0].status)
+        assertEquals("Ejecutar pruebas", todo.items[1].content)
+
+        val prompt = loaded.entries[1] as TermEntry.QuestionPrompt
+        assertEquals("¿Usar Rust JNI?", prompt.question)
+        assertEquals(listOf("Sí", "No"), prompt.options)
+        assertEquals("Sí", prompt.answer)
+
+        val md = store.exportMarkdown(sid)
+        assertTrue(md.contains("Analizar módulo"))
+        assertTrue(md.contains("¿Usar Rust JNI?"))
+        assertTrue(md.contains("Sí"))
+        store.deleteSession(sid)
+    }
+
+    @Test
+    fun viewModel_webSlashCommandWithoutArgs_showsUsageWithoutCrashing() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = PiViewModel(app)
+        vm.submit("/web")
+        var waits = 0
+        while (vm.state.value.busy && waits < 80) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            delay(25)
+            waits++
+        }
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(vm.state.value.busy)
+        assertTrue(vm.state.value.entries.any { it is TermEntry.SysMsg && it.isError && it.text.contains("/web") })
+    }
+
+    @Test
+    fun extensionStore_persistsDeclarativeUi_and_parsesRuntimeUiOps() {
+        val store = PiExtensionStore(appContext())
+        val bansos = PiBansosExtension.buildExtensionItem()
+        store.addOrReplaceExtension(bansos)
+
+        val reloaded = store.loadExtensions().first { it.id == PiBansosExtension.EXTENSION_ID }
+        assertEquals(1, reloaded.ui.statusPills.size)
+        assertEquals(1, reloaded.ui.widgets.size)
+        assertEquals("pi-bansos router", reloaded.ui.widgets.first().title)
+
+        val runtimeJson = """
+            {
+              "text": "ok",
+              "ui": {
+                "theme": "ámbar",
+                "notify": { "message": "Widget actualizado", "icon": "⚡" },
+                "status_pills": [{ "id": "p1", "label": "bansos:ON", "accent": "green", "cmd": "/bansos status" }],
+                "card": {
+                  "title": "Estado Bansos",
+                  "badge": "ON",
+                  "accent": "green",
+                  "rows": [{ "label": "puerto", "value": "17070", "accent": "pri" }],
+                  "actions": [{ "label": "ping", "cmd": "/bansos ping", "accent": "amber" }]
+                }
+              }
+            }
+        """.trimIndent()
+        val ops = store.parseUiOpsFromOutput(PiBansosExtension.EXTENSION_ID, "pi-bansos", runtimeJson)
+        assertNotNull(ops)
+        assertEquals("ok", ops!!.textOutput)
+        assertEquals("ámbar", ops.theme)
+        assertEquals("Widget actualizado", ops.notify?.message)
+        assertEquals(1, ops.statusPills?.size)
+        assertEquals("bansos:ON", ops.statusPills?.first()?.label)
+        assertEquals("Estado Bansos", ops.card?.title)
+        assertEquals(1, ops.card?.actions?.size)
+
+        store.deleteExtension(PiBansosExtension.EXTENSION_ID)
+    }
+
+    @Test
+    fun sessionStore_roundTripsExtensionUiCard_and_viewModelTogglesExtensionUi() {
+        val store = PiSessionStore(appContext())
+        val sid = store.newSessionId()
+        val card = TermEntry.ExtensionUiCard(
+            id = "ext_c1",
+            extensionId = PiBansosExtension.EXTENSION_ID,
+            extensionName = "pi-bansos",
+            title = "Estado router",
+            subtitle = "127.0.0.1:17070",
+            badge = "OK",
+            accent = "green",
+            body = "Conectado",
+            rows = listOf(PiExtWidgetRow("modelo", "auto", "cyan")),
+            actions = listOf(PiExtWidgetAction("ping", "/bansos ping", "amber"))
+        )
+        store.saveSession(sid, emptyList(), listOf(card), 0, 0, 0.0)
+        val loaded = store.loadSession(sid)
+        assertNotNull(loaded)
+        val restored = loaded!!.entries.first() as TermEntry.ExtensionUiCard
+        assertEquals("Estado router", restored.title)
+        assertEquals("modelo", restored.rows.first().label)
+        assertEquals("/bansos ping", restored.actions.first().cmd)
+        assertTrue(store.exportMarkdown(sid).contains("[pi-bansos] Estado router"))
+        store.deleteSession(sid)
+
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val extStore = PiExtensionStore(app)
+        extStore.addOrReplaceExtension(PiBansosExtension.buildExtensionItem())
+        val vm = PiViewModel(app)
+        assertTrue(vm.state.value.extStatusPills.any { it.extensionId == PiBansosExtension.EXTENSION_ID })
+        assertTrue(vm.state.value.extWidgets.any { it.extensionId == PiBansosExtension.EXTENSION_ID })
+
+        vm.dismissExtensionWidget(PiBansosExtension.EXTENSION_ID, "bansos_panel")
+        assertFalse(vm.state.value.extWidgets.any { it.id == "bansos_panel" })
+
+        vm.toggleExtension(PiBansosExtension.EXTENSION_ID, false)
+        assertTrue(vm.state.value.extStatusPills.none { it.extensionId == PiBansosExtension.EXTENSION_ID })
+        extStore.deleteExtension(PiBansosExtension.EXTENSION_ID)
     }
 }

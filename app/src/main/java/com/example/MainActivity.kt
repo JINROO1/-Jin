@@ -243,14 +243,16 @@ private fun PiTerminalAppShell(
                             .clip(RoundedCornerShape(8.dp))
                             .clickable { vm.selectTab(tab) }
                             .testTag("nav_tab_${tab.key}")
-                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
                     ) {
                         Text(
                             text = tab.label,
                             fontFamily = JetBrainsMonoFamily,
                             fontSize = 12.sp,
                             fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
-                            color = if (active) palette.pri else palette.dim
+                            color = if (active) palette.pri else palette.dim,
+                            maxLines = 1,
+                            softWrap = false
                         )
                         Spacer(Modifier.height(4.dp))
                         Box(
@@ -292,6 +294,8 @@ private fun PiTerminalAppShell(
                                 onCopy = vm::copyToClipboard,
                                 onToggleMode = vm::toggleMode,
                                 onCycleModel = vm::cycleModel,
+                                onCycleThinking = vm::cycleThinking,
+                                onOpenProvider = { vm.setProviderDialogOpen(true) },
                                 onOpenPalette = { vm.setPaletteOpen(true) },
                                 onOpenConsole = { vm.setConsoleSheetOpen(true) },
                                 onOpenSessions = { vm.setSessionsDialogOpen(true) },
@@ -309,6 +313,9 @@ private fun PiTerminalAppShell(
                                 onRegenerateLast = vm::regenerateLastTurn,
                                 onRevertLastEdit = vm::revertLastCheckpoint,
                                 onEditUserMessage = vm::editUserMessage,
+                                onAnswerQuestion = vm::answerQuestion,
+                                onExtensionAction = vm::submit,
+                                onDismissExtensionWidget = vm::dismissExtensionWidget,
                                 showConsoleButton = !isWide
                             )
                             PiTab.PTY -> ShellScreen(
@@ -410,6 +417,7 @@ private fun PiTerminalAppShell(
                 initialConfig = state.providerConfig,
                 hasStoredKeyFor = vm::hasStoredKeyFor,
                 onSave = vm::saveProviderConfig,
+                onTestConnection = vm::testProviderConnection,
                 onDismiss = { vm.setProviderDialogOpen(false) }
             )
         }
@@ -450,6 +458,7 @@ private fun PiTerminalAppShell(
                     extPicker.launch(arrayOf("application/json", "text/*", "application/javascript", "application/octet-stream"))
                 },
                 onAddQuickExtension = vm::addQuickExtension,
+                onInstallPiBansos = vm::installPiBansosExtension,
                 onInstallSampleExtension = vm::installSampleExtension,
                 onToggleExtension = vm::toggleExtension,
                 onDeleteExtension = vm::deleteExtension,

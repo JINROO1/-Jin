@@ -14,7 +14,7 @@ object PiPricing {
     private val FREE_LOCAL = ModelSpec(0.0, 0.0, 32_768)
 
     fun specFor(provider: PiProvider, model: String): ModelSpec {
-        if (provider == PiProvider.OLLAMA) return FREE_LOCAL
+        if (provider == PiProvider.OLLAMA || provider == PiProvider.BANSOS) return FREE_LOCAL
         val m = model.lowercase().substringAfterLast('/')
         return when {
             m.contains("claude") && m.contains("opus") -> ModelSpec(15.0, 75.0, 200_000)

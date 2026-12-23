@@ -215,7 +215,39 @@ sealed interface TermEntry {
         override val id: String,
         val summary: String
     ) : TermEntry
+
+    data class TodoCard(
+        override val id: String,
+        val items: List<TodoItem>
+    ) : TermEntry
+
+    data class QuestionPrompt(
+        override val id: String,
+        val question: String,
+        val options: List<String> = emptyList(),
+        val answer: String? = null
+    ) : TermEntry
+
+    data class ExtensionUiCard(
+        override val id: String,
+        val extensionId: String,
+        val extensionName: String,
+        val title: String,
+        val subtitle: String = "",
+        val badge: String = "",
+        val accent: String = "pri",
+        val body: String = "",
+        val rows: List<PiExtWidgetRow> = emptyList(),
+        val actions: List<PiExtWidgetAction> = emptyList()
+    ) : TermEntry
 }
+
+@Immutable
+data class TodoItem(
+    val id: String,
+    val content: String,
+    val status: String = "pending" // "pending" | "in_progress" | "completed"
+)
 
 @Immutable
 data class SlashCommand(
@@ -297,6 +329,8 @@ data class PiUiState(
     val mcpServers: List<PiMcpServerConfig> = emptyList(),
     val mcpTools: List<McpToolDef> = emptyList(),
     val extensions: List<PiExtensionItem> = emptyList(),
+    val extStatusPills: List<PiExtStatusPill> = emptyList(),
+    val extWidgets: List<PiExtWidget> = emptyList(),
     val skills: List<PiSkillItem> = emptyList(),
     val attachments: List<PiAttachment> = emptyList(),
     val paletteOpen: Boolean = false,
@@ -342,6 +376,7 @@ val PI_COMMANDS = listOf(
     SlashCommand("/pty", "abre la terminal interactiva VT100/xterm-256color"),
     SlashCommand("/find", "busca archivos por nombre/patrón en el workspace", true),
     SlashCommand("/grep", "busca texto dentro de archivos del workspace", true),
+    SlashCommand("/web", "busca en la web por palabras clave (sin API key)", true),
     SlashCommand("/ls", "lista archivos en el workspace del agente", true),
     SlashCommand("/read", "lee un archivo del workspace del agente", true),
     SlashCommand("/git", "ejecuta git en el workspace (status, diff, log, commit)", true),

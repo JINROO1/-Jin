@@ -38,6 +38,79 @@ class PiAgentClient(
         activeCall.getAndSet(null)?.cancel()
     }
 
+    suspend fun testConnection(config: PiProviderConfig, apiKey: String): Result<String> = withContext(Dispatchers.IO) {
+        val url = config.baseUrl.trim().ifBlank { config.provider.defaultBaseUrl }
+        if (!url.startsWith("https://") && !url.startsWith("http://")) {
+            return@withContext Result.failure(IllegalArgumentException("URL inválida (debe iniciar con http:// o https://)"))
+        }
+        if (config.provider.requiresKey && apiKey.isBlank()) {
+            return@withContext Result.failure(IllegalStateException("Falta la API key de ${config.provider.label}"))
+        }
+        val started = System.currentTimeMillis()
+        val req = if (config.provider.wireFormat == "anthropic") {
+            val body = JSONObject()
+                .put("model", config.model.trim().ifBlank { config.provider.defaultModel })
+                .put("max_tokens", 8)
+                .put("stream", false)
+                .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", "ok")))
+            Request.Builder()
+                .url(url)
+                .addHeader("x-api-key", apiKey)
+                .addHeader("anthropic-version", "2023-06-01")
+                .addHeader("content-type", "application/json")
+                .post(body.toString().toRequestBody(jsonMedia))
+                .build()
+        } else {
+            val body = JSONObject()
+                .put("model", config.model.trim().ifBlank { config.provider.defaultModel })
+                .put("max_tokens", 8)
+                .put("stream", false)
+                .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", "ok")))
+            Request.Builder()
+                .url(url)
+                .addHeader("content-type", "application/json")
+                .apply {
+                    if (apiKey.isNotBlank()) addHeader("Authorization", "Bearer $apiKey")
+                    else if (config.provider == PiProvider.BANSOS) addHeader("Authorization", "Bearer bansos")
+                }
+                .post(body.toString().toRequestBody(jsonMedia))
+                .build()
+        }
+        runCatching {
+            okHttp.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val detail = runCatching {
+                        val j = JSONObject(raw)
+                        j.optJSONObject("error")?.optString("message") ?: j.optString("message", raw.take(220))
+                    }.getOrElse { raw.take(220) }
+                    throw IllegalStateException(friendlyHttpError(resp.code, detail))
+                }
+                val elapsed = System.currentTimeMillis() - started
+                "✔ conectado (${config.provider.label} · ${elapsed} ms)"
+            }
+        }
+    }
+
+    companion object {
+        fun friendlyHttpError(code: Int, detail: String): String {
+            val clean = detail.trim().take(240)
+            val hint = when (code) {
+                401 -> "revisa tu API key en /provider"
+                403 -> "acceso denegado — verifica permisos o saldo de tu clave"
+                404 -> "endpoint o modelo no encontrado — revisa URL/modelo"
+                429 -> "límite de tasa alcanzado (rate limit)"
+                529 -> "proveedor temporalmente saturado"
+                else -> ""
+            }
+            return if (hint.isNotEmpty()) {
+                if (clean.isNotEmpty()) "HTTP $code: $hint ($clean)" else "HTTP $code: $hint"
+            } else {
+                "HTTP $code: $clean"
+            }
+        }
+    }
+
     private fun buildSystemPrompt(
         config: PiProviderConfig,
         diag: LinuxEnvDiagnostics,
@@ -60,7 +133,7 @@ class PiAgentClient(
             if (extensionTools.isNotEmpty()) add("${extensionTools.size} extensiones: ${extensionTools.joinToString { it.exposedName }}")
         }
         appendLine(
-            "Herramientas: list_files, find_files, read_file, edit_file, write_file, delete_file, move_file, grep_search, web_fetch, run_shell, git_status, git_diff, git_log, git_commit, spawn_subagent" +
+            "Herramientas: list_files, find_files, read_file, edit_file, multi_edit, write_file, delete_file, move_file, grep_search, web_search, web_fetch, run_shell, env_info, todo_write, ask_user, git_status, git_diff, git_log, git_commit, git_branch, spawn_subagent" +
                 if (extraSummary.isNotEmpty()) ", más ${extraSummary.joinToString("; ")}" else "."
         )
         if (activeSkills.isNotEmpty()) {
@@ -95,15 +168,87 @@ class PiAgentClient(
         put(fnTool("read_file", "Lee un archivo del workspace con números de línea.", JSONObject().put("path", strProp("Ruta relativa")).put("start_line", intProp("Línea inicial (1-based)")).put("end_line", intProp("Línea final")), listOf("path")))
         put(fnTool("write_file", "Crea o sobrescribe un archivo dentro del workspace.", JSONObject().put("path", strProp("Ruta relativa")).put("content", strProp("Contenido completo del archivo")), listOf("path", "content")))
         put(fnTool("edit_file", "Reemplaza exactamente una coincidencia única en un archivo.", JSONObject().put("path", strProp("Ruta relativa")).put("old_str", strProp("Texto exacto a reemplazar")).put("new_str", strProp("Nuevo texto")), listOf("path", "old_str", "new_str")))
+        put(
+            fnTool(
+                "multi_edit",
+                "Aplica múltiples reemplazos secuenciales de forma atómica sobre un mismo archivo (con checkpoint previo).",
+                JSONObject()
+                    .put("path", strProp("Ruta relativa del archivo"))
+                    .put(
+                        "edits",
+                        JSONObject()
+                            .put("type", "array")
+                            .put("description", "Lista ordenada de reemplazos {old_str, new_str}")
+                            .put(
+                                "items",
+                                JSONObject()
+                                    .put("type", "object")
+                                    .put(
+                                        "properties",
+                                        JSONObject()
+                                            .put("old_str", strProp("Texto exacto a reemplazar"))
+                                            .put("new_str", strProp("Nuevo texto"))
+                                    )
+                                    .put("required", JSONArray(listOf("old_str", "new_str")))
+                            )
+                    ),
+                listOf("path", "edits")
+            )
+        )
         put(fnTool("delete_file", "Elimina un archivo o directorio dentro del workspace (con checkpoint previo si es archivo).", JSONObject().put("path", strProp("Ruta relativa")), listOf("path")))
         put(fnTool("move_file", "Mueve o renombra un archivo/directorio dentro del workspace.", JSONObject().put("from_path", strProp("Ruta origen relativa")).put("to_path", strProp("Ruta destino relativa")), listOf("from_path", "to_path")))
         put(fnTool("grep_search", "Busca texto (insensible a mayúsculas) en archivos del workspace.", JSONObject().put("query", strProp("Texto a buscar")), listOf("query")))
+        put(fnTool("web_search", "Busca información actualizada en internet por palabras clave y devuelve títulos, URLs y extractos (sin API key).", JSONObject().put("query", strProp("Consulta de búsqueda")).put("max_results", intProp("Máximo de resultados (1-10, por defecto 6)")), listOf("query")))
         put(fnTool("web_fetch", "Descarga y extrae texto legible de una URL pública http(s) para consultar documentación (protección SSRF integrada).", JSONObject().put("url", strProp("URL pública http:// o https://")), listOf("url")))
         put(fnTool("run_shell", "Ejecuta un comando shell en Android o dentro del rootfs Linux (proot/chroot) si está instalado.", JSONObject().put("command", strProp("Comando a ejecutar")).put("in_linux_rootfs", boolProp("Si true y el rootfs está instalado, ejecuta dentro de proot/chroot")), listOf("command")))
+        put(fnTool("env_info", "Inspecciona el entorno Android/Linux (ABI, almacenamiento libre, rootfs, herramientas CLI disponibles, MCP y extensiones).", JSONObject()))
+        put(
+            fnTool(
+                "todo_write",
+                "Actualiza la lista visible de tareas/pasos del plan actual en el terminal del usuario.",
+                JSONObject().put(
+                    "todos",
+                    JSONObject()
+                        .put("type", "array")
+                        .put("description", "Lista de tareas con estado pending, in_progress o completed")
+                        .put(
+                            "items",
+                            JSONObject()
+                                .put("type", "object")
+                                .put(
+                                    "properties",
+                                    JSONObject()
+                                        .put("id", strProp("Identificador breve"))
+                                        .put("content", strProp("Descripción de la tarea"))
+                                        .put("status", strProp("pending | in_progress | completed"))
+                                )
+                                .put("required", JSONArray(listOf("content", "status")))
+                        )
+                ),
+                listOf("todos")
+            )
+        )
+        put(
+            fnTool(
+                "ask_user",
+                "Hace una pregunta interactiva al usuario con botones de opción opcionales y espera su respuesta antes de continuar.",
+                JSONObject()
+                    .put("question", strProp("Pregunta clara para el usuario"))
+                    .put(
+                        "options",
+                        JSONObject()
+                            .put("type", "array")
+                            .put("items", strProp("Opción seleccionable"))
+                            .put("description", "Opciones sugeridas opcionales")
+                    ),
+                listOf("question")
+            )
+        )
         put(fnTool("git_status", "Muestra el estado Git (branch y archivos modificados) en el workspace.", JSONObject()))
         put(fnTool("git_diff", "Muestra el diff Git actual del workspace.", JSONObject().put("staged", boolProp("Si true, muestra cambios en stage (--cached)"))))
         put(fnTool("git_log", "Muestra los últimos commits Git del workspace.", JSONObject().put("count", intProp("Número de commits (1-30)"))))
         put(fnTool("git_commit", "Hace git add -A && git commit -m en el workspace.", JSONObject().put("message", strProp("Mensaje del commit")), listOf("message")))
+        put(fnTool("git_branch", "Lista ramas Git o crea/cambia a una rama en el workspace.", JSONObject().put("action", strProp("list | create | checkout")).put("name", strProp("Nombre de rama para create/checkout"))))
         if (allowSubagent) {
             put(fnTool("spawn_subagent", "Lanza un sub-agente aislado (profundidad máx. 1) para investigar archivos, ejecutar búsquedas o resumir una subtarea antes de responder.", JSONObject().put("task", strProp("Objetivo concreto del sub-agente")).put("focus", strProp("Ruta o foco opcional")), listOf("task")))
         }
@@ -173,7 +318,8 @@ class PiAgentClient(
         extensionStore: PiExtensionStore? = null,
         allowSubagent: Boolean = true,
         onEvent: suspend (AgentLoopEvent) -> Unit,
-        requestPermission: suspend (command: String, isRealShell: Boolean) -> PermDecision
+        requestPermission: suspend (command: String, isRealShell: Boolean) -> PermDecision,
+        requestQuestion: suspend (question: String, options: List<String>) -> String = { _, _ -> "" }
     ): AgentConversationMessage? {
         val url = config.baseUrl.trim().ifBlank { config.provider.defaultBaseUrl }
         if (!url.startsWith("https://") && !url.startsWith("http://")) {
@@ -195,13 +341,13 @@ class PiAgentClient(
             runAnthropicStreamingLoop(
                 config, apiKey, url, systemPrompt, history, attachments, activeSkills, mcpTools, mcpMap,
                 extTools, extToolMap, activeExtensions, extensionStore, serverMap, mcpClient,
-                diag, backend, distro, launchPlan, checkpointStore, allowSubagent, onEvent, requestPermission
+                diag, backend, distro, launchPlan, checkpointStore, allowSubagent, onEvent, requestPermission, requestQuestion
             )
         } else {
             runOpenAiStreamingLoop(
                 config, apiKey, url, systemPrompt, history, attachments, activeSkills, mcpTools, mcpMap,
                 extTools, extToolMap, activeExtensions, extensionStore, serverMap, mcpClient,
-                diag, backend, distro, launchPlan, checkpointStore, allowSubagent, onEvent, requestPermission
+                diag, backend, distro, launchPlan, checkpointStore, allowSubagent, onEvent, requestPermission, requestQuestion
             )
         }
     }
@@ -265,7 +411,8 @@ class PiAgentClient(
         checkpointStore: PiCheckpointStore?,
         allowSubagent: Boolean,
         onEvent: suspend (AgentLoopEvent) -> Unit,
-        requestPermission: suspend (String, Boolean) -> PermDecision
+        requestPermission: suspend (String, Boolean) -> PermDecision,
+        requestQuestion: suspend (String, List<String>) -> String
     ): AgentConversationMessage? {
         val recent = history.takeLast(24)
         val messages = JSONArray()
@@ -317,42 +464,51 @@ class PiAgentClient(
         val collectedThinking = StringBuilder()
         val toolExchanges = mutableListOf<AgentToolExchange>()
 
+        var allowThinking = true
         repeat(12) { iter ->
             onEvent(AgentLoopEvent.Status(if (iter == 0) "transmitiendo desde ${config.model}…" else "paso ${iter + 1} (${config.model})…"))
-            val budget = when (config.thinkingLevel.lowercase()) {
+            val budget = if (!allowThinking) 0 else when (config.thinkingLevel.lowercase()) {
                 "low" -> 1024
                 "medium" -> 4096
                 "high" -> 8192
                 else -> 0
             }
-            val body = JSONObject()
-                .put("model", config.model.trim())
-                .put("max_tokens", if (budget > 0) budget + 2048 else 2048)
-                .put("stream", true)
-                .put("system", systemBlocks)
-                .put("tools", tools)
-                .put("messages", messages)
-            if (budget > 0) {
-                body.put("thinking", JSONObject().put("type", "enabled").put("budget_tokens", budget))
+            fun buildAnthropicReq(thinkBudget: Int): Request {
+                val body = JSONObject()
+                    .put("model", config.model.trim())
+                    .put("max_tokens", if (thinkBudget > 0) thinkBudget + 2048 else 2048)
+                    .put("stream", true)
+                    .put("system", systemBlocks)
+                    .put("tools", tools)
+                    .put("messages", messages)
+                if (thinkBudget > 0) {
+                    body.put("thinking", JSONObject().put("type", "enabled").put("budget_tokens", thinkBudget))
+                }
+                return Request.Builder()
+                    .url(url)
+                    .addHeader("x-api-key", apiKey)
+                    .addHeader("anthropic-version", "2023-06-01")
+                    .addHeader("accept", "text/event-stream")
+                    .addHeader("content-type", "application/json")
+                    .post(body.toString().toRequestBody(jsonMedia))
+                    .build()
             }
 
-            val req = Request.Builder()
-                .url(url)
-                .addHeader("x-api-key", apiKey)
-                .addHeader("anthropic-version", "2023-06-01")
-                .addHeader("accept", "text/event-stream")
-                .addHeader("content-type", "application/json")
-                .post(body.toString().toRequestBody(jsonMedia))
-                .build()
-
-            var streamResult = streamAnthropicSse(req, onEvent)
+            var streamResult = streamAnthropicSse(buildAnthropicReq(budget), onEvent)
+            if (budget > 0 && streamResult.error?.startsWith("HTTP 400") == true &&
+                streamResult.error!!.contains("thinking", ignoreCase = true)
+            ) {
+                allowThinking = false
+                onEvent(AgentLoopEvent.Status("reintentando turno sin bloque thinking previo…"))
+                streamResult = streamAnthropicSse(buildAnthropicReq(0), onEvent)
+            }
             var attempt = 0
             while (isRetryableError(streamResult.error) && attempt < 3) {
                 val backoffMs = 700L * (1 shl attempt)
                 attempt++
                 onEvent(AgentLoopEvent.Status("reintentando ($attempt/3) en ${backoffMs}ms…"))
                 delay(backoffMs)
-                streamResult = streamAnthropicSse(req, onEvent)
+                streamResult = streamAnthropicSse(buildAnthropicReq(if (allowThinking) budget else 0), onEvent)
             }
             if (streamResult.error != null) {
                 onEvent(AgentLoopEvent.Error(streamResult.error))
@@ -387,7 +543,7 @@ class PiAgentClient(
                 val resultStr = executeToolCall(
                     call, config, apiKey, activeSkills, mcpTools, diag, backend, distro, launchPlan,
                     mcpMap, extToolMap, activeExtensions, extensionStore, serverMap, mcpClient,
-                    checkpointStore, allowSubagent, onEvent, requestPermission
+                    checkpointStore, allowSubagent, onEvent, requestPermission, requestQuestion
                 )
                 toolExchanges += AgentToolExchange(call.name, call.argumentsJson.take(180), resultStr.take(360), call.id)
                 resultsArr.put(JSONObject().put("type", "tool_result").put("tool_use_id", call.id).put("content", resultStr))
@@ -429,7 +585,7 @@ class PiAgentClient(
                         val j = JSONObject(raw)
                         j.optJSONObject("error")?.optString("message") ?: j.optString("message", raw.take(260))
                     }.getOrElse { raw.take(260) }
-                    return@withContext AnthropicStreamOut(error = "HTTP ${resp.code}: $detail")
+                    return@withContext AnthropicStreamOut(error = friendlyHttpError(resp.code, detail))
                 }
                 val source = resp.body?.source() ?: return@withContext AnthropicStreamOut(error = "cuerpo de respuesta vacío")
                 val ct = resp.header("Content-Type").orEmpty()
@@ -457,6 +613,9 @@ class PiAgentClient(
 
                 val blocks = mutableMapOf<Int, JSONObject>()
                 val toolJsonBuf = mutableMapOf<Int, StringBuilder>()
+                val textByIdx = mutableMapOf<Int, StringBuilder>()
+                val thinkingByIdx = mutableMapOf<Int, StringBuilder>()
+                val thinkingSigByIdx = mutableMapOf<Int, StringBuilder>()
                 val textBuf = StringBuilder()
                 val thinkingBuf = StringBuilder()
                 val streamId = UUID.randomUUID().toString().take(8)
@@ -481,11 +640,19 @@ class PiAgentClient(
                             val idx = ev.optInt("index", 0)
                             val cb = ev.optJSONObject("content_block") ?: continue
                             blocks[idx] = cb
-                            if (cb.optString("type") == "tool_use") {
-                                toolJsonBuf[idx] = StringBuilder()
-                            } else if (cb.optString("type") == "text" && !streamStarted) {
-                                streamStarted = true
-                                onEvent(AgentLoopEvent.AssistantStreamStart(streamId))
+                            when (cb.optString("type")) {
+                                "tool_use" -> toolJsonBuf[idx] = StringBuilder()
+                                "thinking" -> {
+                                    thinkingByIdx[idx] = StringBuilder(cb.optString("thinking"))
+                                    thinkingSigByIdx[idx] = StringBuilder(cb.optString("signature"))
+                                }
+                                "text" -> {
+                                    textByIdx[idx] = StringBuilder(cb.optString("text"))
+                                    if (!streamStarted) {
+                                        streamStarted = true
+                                        onEvent(AgentLoopEvent.AssistantStreamStart(streamId))
+                                    }
+                                }
                             }
                         }
                         "content_block_delta" -> {
@@ -495,8 +662,15 @@ class PiAgentClient(
                                 "thinking_delta" -> {
                                     val chunk = delta.optString("thinking")
                                     if (chunk.isNotEmpty()) {
+                                        thinkingByIdx.getOrPut(idx) { StringBuilder() }.append(chunk)
                                         thinkingBuf.append(chunk)
-                                        onEvent(AgentLoopEvent.ThinkingDelta(thinkingBuf.toString()))
+                                        onEvent(AgentLoopEvent.ThinkingDelta(chunk))
+                                    }
+                                }
+                                "signature_delta" -> {
+                                    val sig = delta.optString("signature")
+                                    if (sig.isNotEmpty()) {
+                                        thinkingSigByIdx.getOrPut(idx) { StringBuilder() }.append(sig)
                                     }
                                 }
                                 "text_delta" -> {
@@ -506,6 +680,7 @@ class PiAgentClient(
                                             streamStarted = true
                                             onEvent(AgentLoopEvent.AssistantStreamStart(streamId))
                                         }
+                                        textByIdx.getOrPut(idx) { StringBuilder() }.append(chunk)
                                         textBuf.append(chunk)
                                         val now = System.currentTimeMillis()
                                         if (now - lastEmit >= 38L) {
@@ -539,19 +714,40 @@ class PiAgentClient(
                 val calls = mutableListOf<AgentToolCall>()
                 sortedKeys.forEach { idx ->
                     val b = blocks[idx] ?: return@forEach
-                    if (b.optString("type") == "text") {
-                        contentArr.put(JSONObject().put("type", "text").put("text", textBuf.toString()))
-                    } else if (b.optString("type") == "tool_use") {
-                        val rawArgs = toolJsonBuf[idx]?.toString().orEmpty().ifBlank { "{}" }
-                        val parsedArgs = runCatching { JSONObject(rawArgs) }.getOrElse { JSONObject() }
-                        contentArr.put(
-                            JSONObject()
-                                .put("type", "tool_use")
-                                .put("id", b.optString("id"))
-                                .put("name", b.optString("name"))
-                                .put("input", parsedArgs)
-                        )
-                        calls += AgentToolCall(b.optString("id"), b.optString("name"), parsedArgs.toString())
+                    when (b.optString("type")) {
+                        "thinking" -> {
+                            val tText = thinkingByIdx[idx]?.toString().orEmpty()
+                            val sig = thinkingSigByIdx[idx]?.toString().orEmpty()
+                            if (sig.isNotBlank()) {
+                                contentArr.put(
+                                    JSONObject()
+                                        .put("type", "thinking")
+                                        .put("thinking", tText)
+                                        .put("signature", sig)
+                                )
+                            }
+                        }
+                        "redacted_thinking" -> {
+                            contentArr.put(b)
+                        }
+                        "text" -> {
+                            val blockText = textByIdx[idx]?.toString().orEmpty()
+                            if (blockText.isNotEmpty()) {
+                                contentArr.put(JSONObject().put("type", "text").put("text", blockText))
+                            }
+                        }
+                        "tool_use" -> {
+                            val rawArgs = toolJsonBuf[idx]?.toString().orEmpty().ifBlank { "{}" }
+                            val parsedArgs = runCatching { JSONObject(rawArgs) }.getOrElse { JSONObject() }
+                            contentArr.put(
+                                JSONObject()
+                                    .put("type", "tool_use")
+                                    .put("id", b.optString("id"))
+                                    .put("name", b.optString("name"))
+                                    .put("input", parsedArgs)
+                            )
+                            calls += AgentToolCall(b.optString("id"), b.optString("name"), parsedArgs.toString())
+                        }
                     }
                 }
                 AnthropicStreamOut(contentArr, textBuf.toString(), thinkingBuf.toString(), calls, inTok, outTok)
@@ -589,7 +785,8 @@ class PiAgentClient(
         checkpointStore: PiCheckpointStore?,
         allowSubagent: Boolean,
         onEvent: suspend (AgentLoopEvent) -> Unit,
-        requestPermission: suspend (String, Boolean) -> PermDecision
+        requestPermission: suspend (String, Boolean) -> PermDecision,
+        requestQuestion: suspend (String, List<String>) -> String
     ): AgentConversationMessage? {
         val recent = history.takeLast(24)
         val messages = JSONArray().apply {
@@ -636,10 +833,10 @@ class PiAgentClient(
                 .put("tool_choice", "auto")
                 .put("stream", true)
             val effort = config.thinkingLevel.lowercase()
-            if (effort in setOf("low", "medium", "high") && config.provider != PiProvider.OLLAMA) {
+            if (effort in setOf("low", "medium", "high") && config.provider != PiProvider.OLLAMA && config.provider != PiProvider.BANSOS) {
                 body.put("reasoning_effort", effort)
             }
-            if (config.provider != PiProvider.OLLAMA && config.provider != PiProvider.CUSTOM) {
+            if (config.provider != PiProvider.OLLAMA && config.provider != PiProvider.CUSTOM && config.provider != PiProvider.BANSOS) {
                 body.put("stream_options", JSONObject().put("include_usage", true))
             }
 
@@ -649,6 +846,7 @@ class PiAgentClient(
                     .addHeader("accept", "text/event-stream")
                     .addHeader("content-type", "application/json")
                 if (apiKey.isNotBlank()) rb.addHeader("Authorization", "Bearer $apiKey")
+                else if (config.provider == PiProvider.BANSOS) rb.addHeader("Authorization", "Bearer bansos")
                 return rb.post(b.toString().toRequestBody(jsonMedia)).build()
             }
 
@@ -716,7 +914,7 @@ class PiAgentClient(
                 val resultStr = executeToolCall(
                     call, config, apiKey, activeSkills, mcpTools, diag, backend, distro, launchPlan,
                     mcpMap, extToolMap, activeExtensions, extensionStore, serverMap, mcpClient,
-                    checkpointStore, allowSubagent, onEvent, requestPermission
+                    checkpointStore, allowSubagent, onEvent, requestPermission, requestQuestion
                 )
                 toolExchanges += AgentToolExchange(call.name, call.argumentsJson.take(180), resultStr.take(360), call.id)
                 messages.put(JSONObject().put("role", "tool").put("tool_call_id", call.id).put("content", resultStr))
@@ -750,7 +948,7 @@ class PiAgentClient(
                         val j = JSONObject(raw)
                         j.optJSONObject("error")?.optString("message") ?: j.optString("message", raw.take(260))
                     }.getOrElse { raw.take(260) }
-                    return@withContext OpenAiStreamOut(error = "HTTP ${resp.code}: $detail")
+                    return@withContext OpenAiStreamOut(error = friendlyHttpError(resp.code, detail))
                 }
                 val source = resp.body?.source() ?: return@withContext OpenAiStreamOut(error = "respuesta vacía")
                 val ct = resp.header("Content-Type").orEmpty()
@@ -879,7 +1077,8 @@ class PiAgentClient(
         checkpointStore: PiCheckpointStore?,
         allowSubagent: Boolean,
         onEvent: suspend (AgentLoopEvent) -> Unit,
-        requestPermission: suspend (String, Boolean) -> PermDecision
+        requestPermission: suspend (String, Boolean) -> PermDecision,
+        requestQuestion: suspend (String, List<String>) -> String
     ): String {
         val args = runCatching { JSONObject(call.argumentsJson) }.getOrElse { JSONObject() }
         val start = System.currentTimeMillis()
@@ -939,26 +1138,34 @@ class PiAgentClient(
 
         // Herramienta registrada por una Extensión Pi
         if (extTool != null && extensionStore != null) {
-            val label = "EXT ${extTool.extensionName}: ${extTool.rawName} (${extTool.executor}) ${args.toString().take(120)}"
-            val decision = requestPermission(label, extTool.executor != "http")
-            if (decision == PermDecision.DENY) {
-                return JSONObject().put("ok", false).put("error", "permission_denied_by_user").toString()
+            val isBuiltin = extTool.executor.equals("builtin", ignoreCase = true)
+            if (!isBuiltin) {
+                val label = "EXT ${extTool.extensionName}: ${extTool.rawName} (${extTool.executor}) ${args.toString().take(120)}"
+                val decision = requestPermission(label, extTool.executor != "http")
+                if (decision == PermDecision.DENY) {
+                    return JSONObject().put("ok", false).put("error", "permission_denied_by_user").toString()
+                }
             }
             onEvent(AgentLoopEvent.ToolStarted(call.id, "ext:${extTool.rawName}", extTool.extensionName, ToolKind.BASH))
             val res = extensionStore.executeTarget(extTool.executor, extTool.target, args, diag, launchPlan)
             val ok = res.isSuccess
-            val output = res.getOrElse { it.message ?: "error en extensión" }
+            val rawOut = res.getOrElse { it.message ?: "error en extensión" }
+            val uiOps = if (ok) extensionStore.parseUiOpsFromOutput(extTool.extensionId, extTool.extensionName, rawOut) else null
+            if (uiOps != null) {
+                onEvent(AgentLoopEvent.ExtensionUiOpsEvent(extTool.extensionId, extTool.extensionName, uiOps))
+            }
+            val displayOut = uiOps?.textOutput ?: rawOut
             onEvent(
                 AgentLoopEvent.ToolFinished(
                     callId = call.id,
                     name = "ext:${extTool.rawName}",
                     ok = ok,
                     summaryBadge = if (ok) "✔ ext" else "✖ ext",
-                    output = output,
+                    output = displayOut,
                     durationMs = System.currentTimeMillis() - start
                 )
             )
-            return JSONObject().put("ok", ok).put("output", output).toString()
+            return JSONObject().put("ok", ok).put("output", displayOut).toString()
         }
 
         // Búsqueda rápida de archivos por patrón glob/subcadena (equivalente a `find` de Pi)
@@ -1003,23 +1210,46 @@ class PiAgentClient(
         }
 
         // Herramientas Git reales
-        if (call.name in setOf("git_status", "git_diff", "git_log", "git_commit")) {
+        if (call.name in setOf("git_status", "git_diff", "git_log", "git_commit", "git_branch")) {
+            var mutating = false
             val gitCmd = when (call.name) {
                 "git_status" -> "git status -sb"
                 "git_diff" -> if (args.optBoolean("staged", false)) "git diff --cached" else "git diff"
                 "git_log" -> "git log --oneline -n ${args.optInt("count", 10).coerceIn(1, 30)}"
+                "git_branch" -> {
+                    val action = args.optString("action", "list").lowercase()
+                    val branchName = args.optString("name").trim()
+                    when (action) {
+                        "create" -> {
+                            if (branchName.isEmpty() || branchName.contains(Regex("[\\s;|&$`'\"]"))) {
+                                return JSONObject().put("ok", false).put("error", "nombre de rama inválido").toString()
+                            }
+                            mutating = true
+                            "git checkout -b '$branchName'"
+                        }
+                        "checkout" -> {
+                            if (branchName.isEmpty() || branchName.contains(Regex("[\\s;|&$`'\"]"))) {
+                                return JSONObject().put("ok", false).put("error", "nombre de rama inválido").toString()
+                            }
+                            mutating = true
+                            "git checkout '$branchName'"
+                        }
+                        else -> "git branch -a"
+                    }
+                }
                 else -> {
+                    mutating = true
                     val msg = args.optString("message", "update").replace("'", "'\"'\"'")
                     "git add -A && git commit -m '$msg'"
                 }
             }
-            if (call.name == "git_commit") {
+            if (mutating) {
                 val decision = requestPermission(gitCmd, true)
                 if (decision == PermDecision.DENY) {
                     return JSONObject().put("ok", false).put("error", "permission_denied_by_user").toString()
                 }
             }
-            onEvent(AgentLoopEvent.ToolStarted(call.id, call.name, gitCmd, if (call.name == "git_commit") ToolKind.EDIT else ToolKind.READ))
+            onEvent(AgentLoopEvent.ToolStarted(call.id, call.name, gitCmd, if (mutating) ToolKind.EDIT else ToolKind.READ))
             val useRootfs = diag.rootfsInstalled && launchPlan != null && (diag.prootBinaryPresent || diag.hasRoot)
             val res = if (useRootfs) {
                 AndroidLinuxEnv.executeInRootfs(launchPlan!!, "cd '${diag.workspaceDir.replace("'", "'\"'\"'")}' 2>/dev/null || true; $gitCmd")
@@ -1040,6 +1270,42 @@ class PiAgentClient(
                 )
             )
             return JSONObject().put("ok", ok).put("exit_code", res.exitCode).put("output", res.output).toString()
+        }
+
+        // Búsqueda web real (DuckDuckGo HTML + fallback JSON)
+        if (call.name == "web_search") {
+            val query = args.optString("query").trim()
+            val maxResults = args.optInt("max_results", 6).coerceIn(1, 10)
+            onEvent(AgentLoopEvent.ToolStarted(call.id, "web_search", query, ToolKind.READ))
+            val searchRes = PiWebFetcher.search(query, maxResults)
+            val formattedOut = if (searchRes.ok) {
+                searchRes.hits.mapIndexed { idx, hit ->
+                    "${idx + 1}. ${hit.title}\n   ${hit.url}\n   ${hit.snippet}"
+                }.joinToString("\n\n")
+            } else {
+                searchRes.error ?: "sin resultados"
+            }
+            onEvent(
+                AgentLoopEvent.ToolFinished(
+                    callId = call.id,
+                    name = "web_search",
+                    ok = searchRes.ok,
+                    summaryBadge = if (searchRes.ok) "✔ ${searchRes.hits.size}" else "✖ err",
+                    output = formattedOut,
+                    durationMs = System.currentTimeMillis() - start
+                )
+            )
+            val arr = JSONArray()
+            searchRes.hits.forEach { h ->
+                arr.put(JSONObject().put("title", h.title).put("url", h.url).put("snippet", h.snippet))
+            }
+            return JSONObject()
+                .put("ok", searchRes.ok)
+                .put("engine", searchRes.engine)
+                .put("count", searchRes.hits.size)
+                .put("results", arr)
+                .put("error", searchRes.error ?: "")
+                .toString()
         }
 
         // Herramienta web_fetch con protección SSRF
@@ -1064,6 +1330,125 @@ class PiAgentClient(
                 .put("body", fetchRes.body.take(8000))
                 .put("error", fetchRes.error ?: "")
                 .toString()
+        }
+
+        // Plan / checklist interactivo del agente
+        if (call.name == "todo_write") {
+            val arr = args.optJSONArray("todos") ?: JSONArray()
+            val items = (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val content = o.optString("content").trim()
+                if (content.isEmpty()) return@mapNotNull null
+                val status = o.optString("status", "pending").lowercase().let {
+                    if (it in setOf("pending", "in_progress", "completed")) it else "pending"
+                }
+                TodoItem(id = o.optString("id", "t_${i + 1}").ifBlank { "t_${i + 1}" }, content = content, status = status)
+            }
+            onEvent(AgentLoopEvent.TodoUpdated(items))
+            return JSONObject()
+                .put("ok", true)
+                .put("total", items.size)
+                .put("completed", items.count { it.status == "completed" })
+                .toString()
+        }
+
+        // Pregunta interactiva al usuario
+        if (call.name == "ask_user") {
+            val q = args.optString("question").trim()
+            if (q.isEmpty()) return JSONObject().put("ok", false).put("error", "question requerida").toString()
+            val optsArr = args.optJSONArray("options") ?: JSONArray()
+            val opts = (0 until optsArr.length()).map { i -> optsArr.optString(i).trim() }.filter { it.isNotEmpty() }.take(6)
+            val answer = requestQuestion(q, opts)
+            return JSONObject().put("ok", answer.isNotBlank()).put("answer", answer).toString()
+        }
+
+        // Diagnóstico rápido del entorno Android / Linux / Workspace
+        if (call.name == "env_info") {
+            onEvent(AgentLoopEvent.ToolStarted(call.id, "env_info", "${backend.key} · ${distro.key}", ToolKind.READ))
+            val wsFile = java.io.File(diag.workspaceDir)
+            val freeMb = runCatching { wsFile.usableSpace / (1024L * 1024L) }.getOrDefault(0L)
+            val rootfsMb = RootfsInstaller.calculateDirSizeBytes(java.io.File(diag.rootfsDir)) / (1024L * 1024L)
+            val probeCmd = "for c in sh git python3 node cargo rustc gcc clang curl; do command -v \$c >/dev/null 2>&1 && echo \$c; done"
+            val binsRes = withContext(Dispatchers.IO) {
+                if (diag.rootfsInstalled && launchPlan != null && (diag.prootBinaryPresent || diag.hasRoot)) {
+                    AndroidLinuxEnv.executeInRootfs(launchPlan, probeCmd)
+                } else {
+                    AndroidLinuxEnv.executeShell(probeCmd, diag.workspaceDir)
+                }
+            }
+            val bins = binsRes.output.lines().map { it.trim() }.filter { it.isNotBlank() && !it.contains("not found") }
+            val info = JSONObject()
+                .put("ok", true)
+                .put("android_release", diag.androidRelease)
+                .put("sdk_int", diag.sdkInt)
+                .put("abi", diag.primaryAbi)
+                .put("page_size_bytes", diag.pageSizeBytes)
+                .put("page_16kb_ready", diag.is16KbReady)
+                .put("backend", backend.key)
+                .put("distro", distro.key)
+                .put("rootfs_installed", diag.rootfsInstalled)
+                .put("rootfs_size_mb", rootfsMb)
+                .put("proot_present", diag.prootBinaryPresent)
+                .put("has_root", diag.hasRoot)
+                .put("workspace_dir", diag.workspaceDir)
+                .put("workspace_free_mb", freeMb)
+                .put("available_tools_cli", JSONArray(bins))
+                .put("mcp_tools_count", mcpTools.size)
+                .put("extensions_count", activeExtensions.size)
+                .put("skills_count", activeSkills.size)
+            val summaryText = info.toString(2)
+            onEvent(AgentLoopEvent.ToolFinished(call.id, "env_info", true, "✔ ${bins.size} cli", summaryText, durationMs = System.currentTimeMillis() - start))
+            return summaryText
+        }
+
+        // Multi-edición atómica en un archivo
+        if (call.name == "multi_edit") {
+            val relPath = args.optString("path").trim()
+            val editsArr = args.optJSONArray("edits") ?: JSONArray()
+            if (relPath.isEmpty() || editsArr.length() == 0) {
+                return JSONObject().put("ok", false).put("error", "path y edits requeridos").toString()
+            }
+            val decision = requestPermission("multi_edit $relPath (${editsArr.length()} cambios)", false)
+            if (decision == PermDecision.DENY) {
+                onEvent(AgentLoopEvent.ToolFinished(call.id, "multi_edit", false, "denegado", "acción rechazada por el usuario", durationMs = System.currentTimeMillis() - start))
+                return JSONObject().put("ok", false).put("error", "permission_denied_by_user").toString()
+            }
+            onEvent(AgentLoopEvent.ToolStarted(call.id, "multi_edit", "$relPath (${editsArr.length()})", ToolKind.EDIT))
+            val cpId = withContext(Dispatchers.IO) {
+                checkpointStore?.recordBeforeMutation(diag.workspaceDir, relPath, "multi_edit")
+            }
+            var totalAdded = 0
+            var totalRemoved = 0
+            val diffBuilder = StringBuilder()
+            var errorMsg: String? = null
+            for (i in 0 until editsArr.length()) {
+                val ed = editsArr.optJSONObject(i) ?: continue
+                val req = JSONObject()
+                    .put("tool", "edit_file")
+                    .put("base_dir", diag.workspaceDir)
+                    .put("path", relPath)
+                    .put("old_str", ed.optString("old_str"))
+                    .put("new_str", ed.optString("new_str"))
+                val res = withContext(Dispatchers.IO) { PiNativeBridge.executeWorkspaceTool(req) }
+                if (!res.optBoolean("ok", false)) {
+                    errorMsg = "edit[$i]: ${res.optString("error", "falló")}"
+                    break
+                }
+                totalAdded += res.optInt("added", 0)
+                totalRemoved += res.optInt("removed", 0)
+                val d = res.optString("diff", "")
+                if (d.isNotBlank()) diffBuilder.appendLine(d)
+            }
+            if (errorMsg != null) {
+                if (cpId != null) {
+                    withContext(Dispatchers.IO) { checkpointStore?.revertLast(diag.workspaceDir) }
+                }
+                onEvent(AgentLoopEvent.ToolFinished(call.id, "multi_edit", false, "✖ error", errorMsg, durationMs = System.currentTimeMillis() - start))
+                return JSONObject().put("ok", false).put("error", errorMsg).toString()
+            }
+            val diffOut = diffBuilder.toString().trim()
+            onEvent(AgentLoopEvent.ToolFinished(call.id, "multi_edit", true, "+$totalAdded −$totalRemoved", diffOut, diffOut, System.currentTimeMillis() - start))
+            return JSONObject().put("ok", true).put("edits_applied", editsArr.length()).put("added", totalAdded).put("removed", totalRemoved).toString()
         }
 
         val detail = when (call.name) {

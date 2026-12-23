@@ -16,10 +16,89 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 @Immutable
+data class PiExtStatusPill(
+    val extensionId: String,
+    val id: String,
+    val icon: String = "⚡",
+    val label: String,
+    val accent: String = "cyan", // "pri" | "green" | "amber" | "cyan" | "violet" | "red"
+    val onClickCmd: String? = null
+)
+
+@Immutable
+data class PiExtWidgetRow(
+    val label: String,
+    val value: String,
+    val accent: String = "pri"
+)
+
+@Immutable
+data class PiExtWidgetAction(
+    val label: String,
+    val cmd: String,
+    val accent: String = "pri"
+)
+
+@Immutable
+data class PiExtWidget(
+    val extensionId: String,
+    val id: String,
+    val title: String,
+    val subtitle: String = "",
+    val badge: String = "",
+    val accent: String = "pri",
+    val body: String = "",
+    val rows: List<PiExtWidgetRow> = emptyList(),
+    val actions: List<PiExtWidgetAction> = emptyList(),
+    val collapsible: Boolean = true
+)
+
+@Immutable
+data class PiExtUiSpec(
+    val statusPills: List<PiExtStatusPill> = emptyList(),
+    val widgets: List<PiExtWidget> = emptyList(),
+    val themeId: String? = null
+)
+
+data class ExtUiNotify(
+    val message: String,
+    val icon: String = "⚡",
+    val isWarning: Boolean = false,
+    val isError: Boolean = false
+)
+
+data class ExtUiProviderOverride(
+    val providerKey: String,
+    val model: String,
+    val baseUrl: String
+)
+
+data class ExtUiCardSpec(
+    val title: String,
+    val subtitle: String = "",
+    val badge: String = "",
+    val accent: String = "pri",
+    val body: String = "",
+    val rows: List<PiExtWidgetRow> = emptyList(),
+    val actions: List<PiExtWidgetAction> = emptyList()
+)
+
+data class ExtUiOps(
+    val textOutput: String? = null,
+    val notify: ExtUiNotify? = null,
+    val theme: String? = null,
+    val clearUi: Boolean = false,
+    val statusPills: List<PiExtStatusPill>? = null,
+    val widgets: List<PiExtWidget>? = null,
+    val card: ExtUiCardSpec? = null,
+    val providerOverride: ExtUiProviderOverride? = null
+)
+
+@Immutable
 data class PiExtensionCommand(
     val cmd: String,            // ej. "/review"
     val description: String,
-    val actionType: String = "prompt", // "prompt" | "shell" | "script" | "http"
+    val actionType: String = "prompt", // "prompt" | "shell" | "script" | "http" | "builtin"
     val payload: String = ""
 )
 
@@ -31,14 +110,14 @@ data class PiExtensionToolDef(
     val exposedName: String,    // ej. "ext_fmt_check"
     val description: String,
     val inputSchemaJson: String,
-    val executor: String = "shell", // "shell" | "script" | "http"
+    val executor: String = "shell", // "shell" | "script" | "http" | "builtin"
     val target: String = ""
 )
 
 @Immutable
 data class PiExtensionHook(
     val event: String,          // "before_agent_start" | "before_tool_call" | "after_tool_call" | "on_compact"
-    val executor: String = "shell", // "shell" | "script" | "http"
+    val executor: String = "shell", // "shell" | "script" | "http" | "builtin"
     val target: String = ""
 )
 
@@ -49,12 +128,13 @@ data class PiExtensionItem(
     val version: String = "1.0.0",
     val description: String = "",
     val enabled: Boolean = true,
-    val source: String = "local", // "local" | "workspace" | "script"
+    val source: String = "local", // "local" | "workspace" | "script" | "builtin"
     val scriptPath: String = "",
     val systemPrompt: String = "",
     val commands: List<PiExtensionCommand> = emptyList(),
     val tools: List<PiExtensionToolDef> = emptyList(),
-    val hooks: List<PiExtensionHook> = emptyList()
+    val hooks: List<PiExtensionHook> = emptyList(),
+    val ui: PiExtUiSpec = PiExtUiSpec()
 )
 
 /**
@@ -313,8 +393,91 @@ class PiExtensionStore(private val context: Context) {
                 if (res.exitCode == 0) Result.success(res.output.take(8000))
                 else Result.failure(IllegalStateException("exit ${res.exitCode}: ${res.output.take(2000)}"))
             }
+            "builtin" -> {
+                if (target.startsWith("bansos:")) {
+                    PiBansosExtension.executeBuiltin(target, payloadJson, diag, launchPlan)
+                } else {
+                    Result.failure(IllegalArgumentException("extensión builtin desconocida: $target"))
+                }
+            }
             else -> Result.failure(IllegalArgumentException("executor desconocido: $executor"))
         }
+    }
+
+    internal fun parseUiOpsFromOutput(
+        extensionId: String,
+        extensionName: String,
+        rawOutput: String
+    ): ExtUiOps? {
+        val trimmed = rawOutput.trim()
+        if (!trimmed.startsWith("{")) return null
+        val root = runCatching { JSONObject(trimmed) }.getOrNull() ?: return null
+        val uiObj = root.optJSONObject("ui") ?: root.optJSONObject("ui_ops") ?: return null
+
+        val notifyObj = uiObj.optJSONObject("notify")
+        val notify = when {
+            notifyObj != null -> ExtUiNotify(
+                message = notifyObj.optString("message").trim(),
+                icon = notifyObj.optString("icon", "⚡"),
+                isWarning = notifyObj.optBoolean("warning", false),
+                isError = notifyObj.optBoolean("error", false)
+            ).takeIf { it.message.isNotEmpty() }
+            uiObj.has("notify") && uiObj.optString("notify").isNotBlank() ->
+                ExtUiNotify(message = uiObj.optString("notify").trim())
+            else -> null
+        }
+
+        val theme = uiObj.optString("theme").trim().takeIf { it.isNotEmpty() }
+        val clearUi = uiObj.optBoolean("clear_ui", false)
+
+        val pills = if (uiObj.has("status_pills") || uiObj.has("set_status")) {
+            val arr = uiObj.optJSONArray("status_pills") ?: uiObj.optJSONArray("set_status")
+            if (arr != null) parseStatusPills(extensionId, arr)
+            else uiObj.optJSONObject("set_status")?.let { listOfNotNull(parseSinglePill(extensionId, it)) } ?: emptyList()
+        } else null
+
+        val widgets = if (uiObj.has("widgets") || uiObj.has("set_widget")) {
+            val arr = uiObj.optJSONArray("widgets") ?: uiObj.optJSONArray("set_widget")
+            if (arr != null) parseWidgets(extensionId, arr)
+            else uiObj.optJSONObject("set_widget")?.let { listOfNotNull(parseSingleWidget(extensionId, it)) } ?: emptyList()
+        } else null
+
+        val card = uiObj.optJSONObject("card")?.let { c ->
+            val title = c.optString("title").trim()
+            if (title.isEmpty()) null
+            else ExtUiCardSpec(
+                title = title,
+                subtitle = c.optString("subtitle", "").trim(),
+                badge = c.optString("badge", "").trim(),
+                accent = c.optString("accent", "pri").trim(),
+                body = c.optString("body", "").trim(),
+                rows = parseWidgetRows(c.optJSONArray("rows")),
+                actions = parseWidgetActions(c.optJSONArray("actions"))
+            )
+        }
+
+        val provObj = uiObj.optJSONObject("set_provider")
+        val provOverride = if (provObj != null && provObj.optString("provider").isNotBlank()) {
+            ExtUiProviderOverride(
+                providerKey = provObj.optString("provider").trim(),
+                model = provObj.optString("model").trim(),
+                baseUrl = provObj.optString("base_url").trim()
+            )
+        } else null
+
+        val textOut = root.optString("text").trim().takeIf { it.isNotEmpty() }
+            ?: root.optString("output").trim().takeIf { it.isNotEmpty() }
+
+        return ExtUiOps(
+            textOutput = textOut,
+            notify = notify,
+            theme = theme,
+            clearUi = clearUi,
+            statusPills = pills,
+            widgets = widgets,
+            card = card,
+            providerOverride = provOverride
+        )
     }
 
     private fun scriptRunnerFor(file: File): String = when (file.extension.lowercase()) {
@@ -383,6 +546,15 @@ class PiExtensionStore(private val context: Context) {
                 }
             }
         }
+        val uiObj = obj.optJSONObject("ui")
+        val uiSpec = if (uiObj != null) {
+            PiExtUiSpec(
+                statusPills = parseStatusPills(id, uiObj.optJSONArray("status_pills")),
+                widgets = parseWidgets(id, uiObj.optJSONArray("widgets")),
+                themeId = uiObj.optString("theme").trim().takeIf { it.isNotEmpty() }
+            )
+        } else PiExtUiSpec()
+
         return PiExtensionItem(
             id = id,
             name = name,
@@ -394,8 +566,85 @@ class PiExtensionStore(private val context: Context) {
             systemPrompt = obj.optString("system_prompt", obj.optString("systemPrompt", "")),
             commands = cmds,
             tools = tools,
-            hooks = hooks
+            hooks = hooks,
+            ui = uiSpec
         )
+    }
+
+    private fun parseStatusPills(extensionId: String, arr: JSONArray?): List<PiExtStatusPill> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { p -> parseSinglePill(extensionId, p)?.let { add(it) } }
+            }
+        }
+    }
+
+    private fun parseSinglePill(extensionId: String, p: JSONObject): PiExtStatusPill? {
+        val label = p.optString("label").trim()
+        if (label.isEmpty()) return null
+        return PiExtStatusPill(
+            extensionId = extensionId,
+            id = p.optString("id", "pill_${label.hashCode()}").trim(),
+            icon = p.optString("icon", "⚡"),
+            label = label,
+            accent = p.optString("accent", "cyan").trim(),
+            onClickCmd = p.optString("cmd", p.optString("on_click_cmd", "")).trim().takeIf { it.isNotEmpty() }
+        )
+    }
+
+    private fun parseWidgets(extensionId: String, arr: JSONArray?): List<PiExtWidget> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { w -> parseSingleWidget(extensionId, w)?.let { add(it) } }
+            }
+        }
+    }
+
+    private fun parseSingleWidget(extensionId: String, w: JSONObject): PiExtWidget? {
+        val title = w.optString("title").trim()
+        if (title.isEmpty()) return null
+        return PiExtWidget(
+            extensionId = extensionId,
+            id = w.optString("id", "w_${title.hashCode()}").trim(),
+            title = title,
+            subtitle = w.optString("subtitle", "").trim(),
+            badge = w.optString("badge", "").trim(),
+            accent = w.optString("accent", "pri").trim(),
+            body = w.optString("body", "").trim(),
+            rows = parseWidgetRows(w.optJSONArray("rows")),
+            actions = parseWidgetActions(w.optJSONArray("actions")),
+            collapsible = w.optBoolean("collapsible", true)
+        )
+    }
+
+    private fun parseWidgetRows(arr: JSONArray?): List<PiExtWidgetRow> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val r = arr.optJSONObject(i) ?: continue
+                val lbl = r.optString("label").trim()
+                val v = r.optString("value").trim()
+                if (lbl.isNotEmpty() || v.isNotEmpty()) {
+                    add(PiExtWidgetRow(lbl, v, r.optString("accent", "pri")))
+                }
+            }
+        }
+    }
+
+    private fun parseWidgetActions(arr: JSONArray?): List<PiExtWidgetAction> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val a = arr.optJSONObject(i) ?: continue
+                val lbl = a.optString("label").trim()
+                val cmd = a.optString("cmd").trim()
+                if (lbl.isNotEmpty() && cmd.isNotEmpty()) {
+                    add(PiExtWidgetAction(lbl, cmd, a.optString("accent", "pri")))
+                }
+            }
+        }
     }
 
     private fun toJson(item: PiExtensionItem): JSONObject {
@@ -424,6 +673,45 @@ class PiExtensionStore(private val context: Context) {
         item.hooks.forEach { h ->
             hooks.put(JSONObject().put("event", h.event).put("executor", h.executor).put("target", h.target))
         }
+        val pillsArr = JSONArray().apply {
+            item.ui.statusPills.forEach { p ->
+                put(
+                    JSONObject()
+                        .put("id", p.id)
+                        .put("icon", p.icon)
+                        .put("label", p.label)
+                        .put("accent", p.accent)
+                        .put("cmd", p.onClickCmd ?: "")
+                )
+            }
+        }
+        val widgetsArr = JSONArray().apply {
+            item.ui.widgets.forEach { w ->
+                val rowsArr = JSONArray().apply {
+                    w.rows.forEach { r -> put(JSONObject().put("label", r.label).put("value", r.value).put("accent", r.accent)) }
+                }
+                val actsArr = JSONArray().apply {
+                    w.actions.forEach { a -> put(JSONObject().put("label", a.label).put("cmd", a.cmd).put("accent", a.accent)) }
+                }
+                put(
+                    JSONObject()
+                        .put("id", w.id)
+                        .put("title", w.title)
+                        .put("subtitle", w.subtitle)
+                        .put("badge", w.badge)
+                        .put("accent", w.accent)
+                        .put("body", w.body)
+                        .put("rows", rowsArr)
+                        .put("actions", actsArr)
+                        .put("collapsible", w.collapsible)
+                )
+            }
+        }
+        val uiJson = JSONObject()
+            .put("status_pills", pillsArr)
+            .put("widgets", widgetsArr)
+            .apply { item.ui.themeId?.let { put("theme", it) } }
+
         return JSONObject()
             .put("id", item.id)
             .put("name", item.name)
@@ -436,6 +724,7 @@ class PiExtensionStore(private val context: Context) {
             .put("commands", cmds)
             .put("tools", tools)
             .put("hooks", hooks)
+            .put("ui", uiJson)
     }
 
     companion object {

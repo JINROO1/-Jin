@@ -39,16 +39,29 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.ImeAction
 import com.example.engine.BadgeKind
 import com.example.engine.DiffLineKind
 import com.example.engine.PermDecision
+import com.example.engine.PiExtWidget
 import com.example.engine.TermEntry
+import com.example.engine.TodoItem
 import com.example.engine.ToolKind
 import com.example.ui.theme.JetBrainsMonoFamily
+import com.example.ui.theme.PiPalette
 import com.example.ui.theme.PiTheme
 
 private const val PI_ASCII = """ ██████╗ ██╗
@@ -492,32 +505,196 @@ fun PiActionChip(
     }
 }
 
+sealed interface MdBlock {
+    data class Heading(val level: Int, val text: String) : MdBlock
+    data class CodeFence(val lang: String, val code: String, val closed: Boolean) : MdBlock
+    data class Bullet(val text: String) : MdBlock
+    data class Numbered(val number: String, val text: String) : MdBlock
+    data class Quote(val text: String) : MdBlock
+    data object Divider : MdBlock
+    data class Paragraph(val text: String) : MdBlock
+}
+
+fun parseMarkdownBlocks(markdown: String): List<MdBlock> {
+    if (markdown.isEmpty()) return listOf(MdBlock.Paragraph(""))
+    val out = mutableListOf<MdBlock>()
+    val lines = markdown.split("\n")
+    var i = 0
+    while (i < lines.size) {
+        val raw = lines[i]
+        val trimmed = raw.trim()
+        if (trimmed.startsWith("```")) {
+            val lang = trimmed.removePrefix("```").trim()
+            val codeLines = mutableListOf<String>()
+            var closed = false
+            i++
+            while (i < lines.size) {
+                if (lines[i].trim().startsWith("```")) {
+                    closed = true
+                    i++
+                    break
+                }
+                codeLines += lines[i]
+                i++
+            }
+            out += MdBlock.CodeFence(lang = lang, code = codeLines.joinToString("\n"), closed = closed)
+            continue
+        }
+        when {
+            trimmed == "---" || trimmed == "***" -> out += MdBlock.Divider
+            trimmed.startsWith("### ") -> out += MdBlock.Heading(3, trimmed.removePrefix("### "))
+            trimmed.startsWith("## ") -> out += MdBlock.Heading(2, trimmed.removePrefix("## "))
+            trimmed.startsWith("# ") -> out += MdBlock.Heading(1, trimmed.removePrefix("# "))
+            trimmed.startsWith("> ") -> out += MdBlock.Quote(trimmed.removePrefix("> "))
+            trimmed.startsWith("- ") || trimmed.startsWith("* ") -> out += MdBlock.Bullet(trimmed.drop(2))
+            Regex("^\\d+\\.\\s+.*$").matches(trimmed) -> {
+                val m = Regex("^(\\d+\\.)\\s+(.*)$").find(trimmed)
+                out += MdBlock.Numbered(m?.groupValues?.get(1) ?: "1.", m?.groupValues?.get(2) ?: trimmed)
+            }
+            else -> out += MdBlock.Paragraph(raw)
+        }
+        i++
+    }
+    return out
+}
+
 @Composable
 fun RichMarkdownBlock(
     markdown: String,
-    isStreaming: Boolean = false
+    isStreaming: Boolean = false,
+    onCopyCode: ((String, String) -> Unit)? = null
 ) {
     val palette = PiTheme.palette
     val fx = PiTheme.fx
     val fs = fx.fontSizeSp.sp
     val lh = (fx.fontSizeSp * fx.lineHeight).sp
 
-    val lines = markdown.split("\n")
-    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-        lines.forEachIndexed { idx, line ->
-            val isLast = idx == lines.lastIndex
-            when {
-                line.startsWith("## ") -> {
+    val blocks = parseMarkdownBlocks(markdown)
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        blocks.forEachIndexed { idx, block ->
+            val isLast = idx == blocks.lastIndex
+            when (block) {
+                is MdBlock.Heading -> {
+                    val delta = when (block.level) {
+                        1 -> 2.0f
+                        2 -> 1.0f
+                        else -> 0.25f
+                    }
                     Text(
-                        text = buildInlineMarkdown(line.removePrefix("## "), palette.priBright, palette.accents.amber),
+                        text = buildInlineMarkdown(block.text, palette.priBright, palette.accents.amber),
                         fontFamily = JetBrainsMonoFamily,
                         fontWeight = FontWeight.Bold,
-                        fontSize = (fx.fontSizeSp + 0.5f).sp,
+                        fontSize = (fx.fontSizeSp + delta).sp,
                         color = palette.priBright,
                         modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)
                     )
                 }
-                line.startsWith("- ") -> {
+                is MdBlock.Divider -> {
+                    HorizontalDivider(
+                        color = palette.border,
+                        modifier = Modifier.padding(vertical = 4.dp)
+                    )
+                }
+                is MdBlock.Quote -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Min)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(palette.surface.copy(alpha = 0.55f))
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(3.dp)
+                                .fillMaxHeight()
+                                .background(palette.accents.cyan.copy(alpha = 0.7f))
+                        )
+                        Text(
+                            text = buildInlineMarkdown(block.text, palette.priBright, palette.accents.amber),
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = fs,
+                            lineHeight = lh,
+                            color = palette.dim,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(horizontal = 9.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+                is MdBlock.CodeFence -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 2.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(palette.bg0.copy(alpha = 0.85f))
+                            .border(1.dp, palette.border, RoundedCornerShape(9.dp))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.overlay.copy(alpha = 0.7f))
+                                .padding(start = 10.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = block.lang.ifBlank { "código" },
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = palette.accents.cyan,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                            if (onCopyCode != null && block.code.isNotBlank()) {
+                                Box(
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            val label = if (block.lang.isNotBlank()) "bloque ${block.lang}" else "código"
+                                            onCopyCode(label, block.code)
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "⧉ copiar",
+                                        fontFamily = JetBrainsMonoFamily,
+                                        fontSize = 10.sp,
+                                        color = palette.dim,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
+                        HorizontalDivider(color = palette.border.copy(alpha = 0.65f))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.Bottom
+                        ) {
+                            val codeSize = (fx.fontSizeSp - 1.0f).coerceIn(10.5f, 16f).sp
+                            Text(
+                                text = block.code.ifEmpty { " " },
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = codeSize,
+                                lineHeight = (codeSize.value * 1.45f).sp,
+                                color = palette.priBright,
+                                softWrap = false
+                            )
+                            if (isStreaming && isLast && !block.closed) {
+                                Spacer(Modifier.width(4.dp))
+                                BlinkingCursor(palette.pri)
+                            }
+                        }
+                    }
+                }
+                is MdBlock.Bullet -> {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
                             text = "•",
@@ -527,7 +704,7 @@ fun RichMarkdownBlock(
                             color = palette.pri
                         )
                         Text(
-                            text = buildInlineMarkdown(line.removePrefix("- "), palette.priBright, palette.accents.amber),
+                            text = buildInlineMarkdown(block.text, palette.priBright, palette.accents.amber),
                             fontFamily = JetBrainsMonoFamily,
                             fontSize = fs,
                             lineHeight = lh,
@@ -536,20 +713,17 @@ fun RichMarkdownBlock(
                         )
                     }
                 }
-                Regex("^\\d+\\.\\s").containsMatchIn(line) -> {
-                    val match = Regex("^(\\d+\\.)\\s+(.*)$").find(line)
-                    val num = match?.groupValues?.get(1) ?: "1."
-                    val rest = match?.groupValues?.get(2) ?: line
+                is MdBlock.Numbered -> {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
-                            text = num,
+                            text = block.number,
                             fontFamily = JetBrainsMonoFamily,
                             fontWeight = FontWeight.Bold,
                             fontSize = fs,
                             color = palette.accents.amber
                         )
                         Text(
-                            text = buildInlineMarkdown(rest, palette.priBright, palette.accents.amber),
+                            text = buildInlineMarkdown(block.text, palette.priBright, palette.accents.amber),
                             fontFamily = JetBrainsMonoFamily,
                             fontSize = fs,
                             lineHeight = lh,
@@ -558,10 +732,10 @@ fun RichMarkdownBlock(
                         )
                     }
                 }
-                else -> {
+                is MdBlock.Paragraph -> {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = buildInlineMarkdown(line, palette.priBright, palette.accents.amber),
+                            text = buildInlineMarkdown(block.text, palette.priBright, palette.accents.amber),
                             fontFamily = JetBrainsMonoFamily,
                             fontSize = fs,
                             lineHeight = lh,
@@ -584,29 +758,38 @@ private fun buildInlineMarkdown(
     boldColor: Color,
     codeColor: Color
 ): AnnotatedString = buildAnnotatedString {
-    val pattern = Regex("(\\*\\*[^*]+\\*\\*|`[^`]+`)")
+    val pattern = Regex("(\\*\\*[^*]+\\*\\*|`[^`]+`|\\*[^*\\s][^*]*\\*)")
     var cursor = 0
     for (m in pattern.findAll(text)) {
         if (m.range.first > cursor) {
             append(text.substring(cursor, m.range.first))
         }
         val token = m.value
-        if (token.startsWith("**")) {
-            val inner = token.removePrefix("**").removeSuffix("**")
-            pushStyle(SpanStyle(color = boldColor, fontWeight = FontWeight.Bold))
-            append(inner)
-            pop()
-        } else {
-            val inner = token.removePrefix("`").removeSuffix("`")
-            pushStyle(
-                SpanStyle(
-                    color = codeColor,
-                    background = codeColor.copy(alpha = 0.12f),
-                    fontWeight = FontWeight.Medium
+        when {
+            token.startsWith("**") -> {
+                val inner = token.removePrefix("**").removeSuffix("**")
+                pushStyle(SpanStyle(color = boldColor, fontWeight = FontWeight.Bold))
+                append(inner)
+                pop()
+            }
+            token.startsWith("`") -> {
+                val inner = token.removePrefix("`").removeSuffix("`")
+                pushStyle(
+                    SpanStyle(
+                        color = codeColor,
+                        background = codeColor.copy(alpha = 0.12f),
+                        fontWeight = FontWeight.Medium
+                    )
                 )
-            )
-            append(" $inner ")
-            pop()
+                append(" $inner ")
+                pop()
+            }
+            else -> {
+                val inner = token.removePrefix("*").removeSuffix("*")
+                pushStyle(SpanStyle(fontStyle = FontStyle.Italic))
+                append(inner)
+                pop()
+            }
         }
         cursor = m.range.last + 1
     }
@@ -727,3 +910,486 @@ fun CompactNoteView(entry: TermEntry.CompactNote) {
         )
     }
 }
+
+@Composable
+fun TodoCardView(entry: TermEntry.TodoCard) {
+    val palette = PiTheme.palette
+    val doneCount = entry.items.count { it.status == "completed" }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 5.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(palette.surface.copy(alpha = 0.72f))
+            .border(1.dp, palette.pri.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "☑ plan de tareas",
+                fontFamily = JetBrainsMonoFamily,
+                fontWeight = FontWeight.Bold,
+                fontSize = 12.sp,
+                color = palette.priBright
+            )
+            StatusBadge(
+                text = "$doneCount/${entry.items.size}",
+                kind = if (doneCount == entry.items.size && entry.items.isNotEmpty()) BadgeKind.OK else BadgeKind.RUN
+            )
+        }
+        entry.items.forEach { item ->
+            val (glyph, color) = when (item.status) {
+                "completed" -> "✔" to palette.accents.green
+                "in_progress" -> "◐" to palette.accents.amber
+                else -> "○" to palette.faint
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.Top
+            ) {
+                Text(
+                    text = glyph,
+                    fontFamily = JetBrainsMonoFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp,
+                    color = color
+                )
+                Text(
+                    text = item.content,
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 11.5.sp,
+                    color = if (item.status == "completed") palette.dim else palette.text,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun QuestionPromptCard(
+    entry: TermEntry.QuestionPrompt,
+    onAnswer: (String) -> Unit
+) {
+    val palette = PiTheme.palette
+    val resolved = !entry.answer.isNullOrBlank()
+    val accent = if (resolved) palette.accents.green else palette.accents.cyan
+    var customReply by remember(entry.id) { mutableStateOf("") }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 5.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(accent.copy(alpha = if (resolved) 0.05f else 0.09f))
+            .border(1.dp, accent.copy(alpha = 0.48f), RoundedCornerShape(10.dp))
+    ) {
+        Row(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+            Box(modifier = Modifier.width(3.dp).fillMaxHeight().background(accent))
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = if (resolved) "✔ respondido: ${entry.answer}" else "? pi pregunta:",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = accent
+                )
+                Text(
+                    text = entry.question,
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 12.5.sp,
+                    color = palette.priBright
+                )
+                if (!resolved) {
+                    if (entry.options.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            entry.options.forEachIndexed { idx, opt ->
+                                PiActionChip(
+                                    label = opt,
+                                    fg = if (idx == 0) palette.bg0 else palette.pri,
+                                    bg = if (idx == 0) palette.pri else palette.bg0,
+                                    border = palette.pri.copy(alpha = 0.55f),
+                                    tag = "question_opt_$idx",
+                                    onClick = { onAnswer(opt) }
+                                )
+                            }
+                        }
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(palette.bg0)
+                            .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                            .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        BasicTextField(
+                            value = customReply,
+                            onValueChange = { customReply = it },
+                            singleLine = true,
+                            textStyle = TextStyle(
+                                color = palette.priBright,
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 12.sp
+                            ),
+                            cursorBrush = SolidColor(palette.pri),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                            keyboardActions = KeyboardActions(onSend = {
+                                val t = customReply.trim()
+                                if (t.isNotEmpty()) onAnswer(t)
+                            }),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("question_custom_input"),
+                            decorationBox = { inner ->
+                                if (customReply.isEmpty()) {
+                                    Text(
+                                        text = "escribe tu respuesta…",
+                                        fontFamily = JetBrainsMonoFamily,
+                                        fontSize = 11.5.sp,
+                                        color = palette.faint
+                                    )
+                                }
+                                inner()
+                            }
+                        )
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(palette.pri)
+                                .clickable {
+                                    val t = customReply.trim()
+                                    if (t.isNotEmpty()) onAnswer(t)
+                                }
+                                .testTag("question_send_btn")
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("↵", color = palette.bg0, fontFamily = JetBrainsMonoFamily, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fun extAccentColor(accent: String, palette: PiPalette): Color = when (accent.lowercase()) {
+    "green" -> palette.accents.green
+    "amber" -> palette.accents.amber
+    "cyan" -> palette.accents.cyan
+    "violet" -> palette.accents.violet
+    "red" -> palette.accents.red
+    "dim" -> palette.dim
+    else -> palette.pri
+}
+
+@Composable
+fun ExtensionUiCardView(
+    entry: TermEntry.ExtensionUiCard,
+    onAction: (String) -> Unit
+) {
+    val palette = PiTheme.palette
+    val accent = extAccentColor(entry.accent, palette)
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 5.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(palette.surface.copy(alpha = 0.78f))
+            .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+    ) {
+        Row(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+            Box(modifier = Modifier.width(3.dp).fillMaxHeight().background(accent))
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "[${entry.extensionName}]",
+                            fontFamily = JetBrainsMonoFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.5.sp,
+                            color = accent,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                        Text(
+                            text = entry.title,
+                            fontFamily = JetBrainsMonoFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            color = palette.priBright,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (entry.badge.isNotBlank()) {
+                        StatusBadge(
+                            text = entry.badge,
+                            kind = when (entry.accent.lowercase()) {
+                                "green" -> BadgeKind.OK
+                                "red" -> BadgeKind.ERR
+                                else -> BadgeKind.RUN
+                            }
+                        )
+                    }
+                }
+                if (entry.subtitle.isNotBlank()) {
+                    Text(
+                        text = entry.subtitle,
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 10.5.sp,
+                        color = palette.dim
+                    )
+                }
+                if (entry.rows.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        entry.rows.forEach { row ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = row.label,
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 10.5.sp,
+                                    color = palette.dim,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.width(126.dp)
+                                )
+                                Text(
+                                    text = row.value,
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = extAccentColor(row.accent, palette),
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+                }
+                if (entry.body.isNotBlank()) {
+                    Text(
+                        text = entry.body,
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        color = palette.text
+                    )
+                }
+                if (entry.actions.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        entry.actions.forEachIndexed { idx, act ->
+                            val c = extAccentColor(act.accent, palette)
+                            PiActionChip(
+                                label = act.label,
+                                fg = c,
+                                bg = c.copy(alpha = 0.12f),
+                                border = c.copy(alpha = 0.45f),
+                                tag = "ext_card_act_${entry.extensionId}_$idx",
+                                onClick = { onAction(act.cmd) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ExtensionWidgetsStrip(
+    widgets: List<PiExtWidget>,
+    onAction: (String) -> Unit,
+    onDismissWidget: (String, String) -> Unit
+) {
+    if (widgets.isEmpty()) return
+    val palette = PiTheme.palette
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        widgets.forEach { w ->
+            var collapsed by remember(w.extensionId, w.id) { mutableStateOf(false) }
+            val accent = extAccentColor(w.accent, palette)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(palette.surface.copy(alpha = 0.88f))
+                    .border(1.dp, accent.copy(alpha = 0.42f), RoundedCornerShape(9.dp))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "⚡ ${w.title}",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.5.sp,
+                        color = accent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (w.badge.isNotBlank()) {
+                        Text(
+                            text = w.badge,
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = palette.bg0,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(accent)
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                    if (w.collapsible) {
+                        Text(
+                            text = if (collapsed) "▾" else "▴",
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 12.sp,
+                            color = palette.dim,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clickable { collapsed = !collapsed }
+                                .padding(horizontal = 6.dp)
+                        )
+                    }
+                    Text(
+                        text = "✕",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 11.sp,
+                        color = palette.faint,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clickable { onDismissWidget(w.extensionId, w.id) }
+                            .padding(horizontal = 6.dp)
+                    )
+                }
+                AnimatedVisibility(visible = !collapsed) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (w.subtitle.isNotBlank()) {
+                            Text(
+                                text = w.subtitle,
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 10.sp,
+                                color = palette.dim,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        w.rows.forEach { r ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = r.label,
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 10.sp,
+                                    color = palette.faint,
+                                    maxLines = 1,
+                                    modifier = Modifier.width(104.dp)
+                                )
+                                Text(
+                                    text = r.value,
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 10.sp,
+                                    color = extAccentColor(r.accent, palette),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                        if (w.body.isNotBlank()) {
+                            Text(
+                                text = w.body,
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 10.5.sp,
+                                color = palette.text
+                            )
+                        }
+                        if (w.actions.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                w.actions.forEachIndexed { idx, act ->
+                                    val ac = extAccentColor(act.accent, palette)
+                                    Box(
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(ac.copy(alpha = 0.12f))
+                                            .border(1.dp, ac.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                                            .clickable { onAction(act.cmd) }
+                                            .testTag("ext_widget_act_${w.id}_$idx")
+                                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = act.label,
+                                            fontFamily = JetBrainsMonoFamily,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 10.sp,
+                                            color = ac,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
