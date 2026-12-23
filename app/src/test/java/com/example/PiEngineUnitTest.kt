@@ -268,4 +268,20 @@ class PiEngineUnitTest {
         assertTrue(item.ui.statusPills.isNotEmpty())
         assertTrue(item.ui.widgets.isNotEmpty())
     }
+
+    @Test
+    fun bansosDependencyCommand_targetsAlpineAndUbuntuWithNode22AndBansosRouter() {
+        val alpineCmd = com.example.engine.PiBansosExtension.dependencyInstallCommand(com.example.engine.LinuxDistro.ALPINE_321)
+        assertTrue(alpineCmd.contains("apk add"))
+        assertTrue(alpineCmd.contains("nodejs"))
+        assertTrue(alpineCmd.contains("npm install -g"))
+        assertTrue(alpineCmd.contains("bansos-router"))
+        assertTrue(alpineCmd.contains("NODE_MAJ"))
+
+        val ubuntuCmd = com.example.engine.PiBansosExtension.dependencyInstallCommand(com.example.engine.LinuxDistro.DEBIAN_BOOKWORM)
+        assertTrue(ubuntuCmd.contains("apt-get install"))
+        assertTrue(ubuntuCmd.contains("setup_22.x"))
+        assertTrue(ubuntuCmd.contains("npm install -g"))
+        assertTrue(ubuntuCmd.contains("bansos-router"))
+    }
 }

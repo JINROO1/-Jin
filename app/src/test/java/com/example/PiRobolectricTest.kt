@@ -446,4 +446,35 @@ class PiRobolectricTest {
         assertTrue(vm.state.value.extStatusPills.none { it.extensionId == PiBansosExtension.EXTENSION_ID })
         extStore.deleteExtension(PiBansosExtension.EXTENSION_ID)
     }
+
+    @Test
+    fun viewModel_bansosInstallRequiresLinuxRootfs_andDoesNotRegisterWithoutIt() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val extStore = PiExtensionStore(app)
+        extStore.deleteExtension(PiBansosExtension.EXTENSION_ID)
+
+        // Asegura que no existe rootfs para la distro actual
+        com.example.engine.LinuxDistro.entries.forEach { d ->
+            File(app.filesDir, "rootfs/${d.key}").deleteRecursively()
+        }
+
+        val vm = PiViewModel(app)
+        assertFalse(vm.state.value.envDiagnostics?.rootfsInstalled == true)
+
+        vm.installPiBansosExtension()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        assertFalse(vm.state.value.extensions.any { it.id == PiBansosExtension.EXTENSION_ID })
+        assertFalse(vm.state.value.bansosInstallBusy)
+        assertEquals(com.example.engine.PiTab.ENTORNO, vm.state.value.activeTab)
+        assertTrue(vm.state.value.entries.any { it is TermEntry.SysMsg && it.isError && it.text.contains("distribución Linux") })
+
+        // Tampoco permite activar una entrada previa si no hay rootfs
+        extStore.addOrReplaceExtension(PiBansosExtension.buildExtensionItem().copy(enabled = false))
+        val vm2 = PiViewModel(app)
+        vm2.toggleExtension(PiBansosExtension.EXTENSION_ID, true)
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(vm2.state.value.extensions.first { it.id == PiBansosExtension.EXTENSION_ID }.enabled)
+        extStore.deleteExtension(PiBansosExtension.EXTENSION_ID)
+    }
 }

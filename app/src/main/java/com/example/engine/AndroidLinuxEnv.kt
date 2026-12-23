@@ -215,37 +215,74 @@ object AndroidLinuxEnv {
             }
         }
 
-    suspend fun executeInRootfs(
+    fun buildRootfsProcessBuilder(
         plan: LaunchPlan,
         command: String
+    ): ProcessBuilder {
+        val cmdArgs = mutableListOf(plan.executable)
+        if (plan.executable.endsWith("libproot.so")) {
+            val baseArgs = plan.args.dropLast(1) // quita "--login"
+            cmdArgs.addAll(baseArgs)
+            cmdArgs.add("-c")
+            cmdArgs.add(command)
+        } else {
+            // chroot vía su -c: sustituir --login por -c '<comando>' con escape seguro
+            val escaped = command.replace("'", "'\"'\"'")
+            if (plan.args.size >= 2 && plan.args[0] == "-c" && plan.args[1].endsWith("--login")) {
+                cmdArgs.add("-c")
+                cmdArgs.add(plan.args[1].removeSuffix("--login") + "-c '$escaped'")
+            } else {
+                cmdArgs.addAll(plan.args)
+            }
+        }
+        val pb = ProcessBuilder(cmdArgs).redirectErrorStream(true)
+        val env = pb.environment()
+        plan.env.forEach { (k, v) -> env[k] = v }
+        return pb
+    }
+
+    suspend fun executeInRootfs(
+        plan: LaunchPlan,
+        command: String,
+        timeoutSeconds: Long = 15L,
+        maxOutputChars: Int = 6000,
+        onOutputLine: ((String) -> Unit)? = null
     ): ShellResult = withContext(Dispatchers.IO) {
         val start = System.currentTimeMillis()
         try {
-            val cmdArgs = mutableListOf(plan.executable)
-            if (plan.executable.endsWith("libproot.so")) {
-                val baseArgs = plan.args.dropLast(1) // quita "--login"
-                cmdArgs.addAll(baseArgs)
-                cmdArgs.add("-c")
-                cmdArgs.add(command)
-            } else {
-                // chroot vía su -c: sustituir --login por -c '<comando>' con escape seguro
-                val escaped = command.replace("'", "'\"'\"'")
-                if (plan.args.size >= 2 && plan.args[0] == "-c" && plan.args[1].endsWith("--login")) {
-                    cmdArgs.add("-c")
-                    cmdArgs.add(plan.args[1].removeSuffix("--login") + "-c '$escaped'")
-                } else {
-                    cmdArgs.addAll(plan.args)
+            val proc = buildRootfsProcessBuilder(plan, command).start()
+            val buf = StringBuilder()
+            val readerThread = Thread {
+                runCatching {
+                    proc.inputStream.bufferedReader().use { br ->
+                        while (true) {
+                            val line = br.readLine() ?: break
+                            synchronized(buf) {
+                                if (buf.isNotEmpty()) buf.append('\n')
+                                buf.append(line)
+                                if (buf.length > maxOutputChars * 2) {
+                                    buf.delete(0, buf.length - maxOutputChars)
+                                }
+                            }
+                            onOutputLine?.invoke(line)
+                        }
+                    }
                 }
+            }.apply {
+                isDaemon = true
+                start()
             }
-            val pb = ProcessBuilder(cmdArgs).redirectErrorStream(true)
-            val env = pb.environment()
-            plan.env.forEach { (k, v) -> env[k] = v }
-            val proc = pb.start()
-            val finished = proc.waitFor(15, TimeUnit.SECONDS)
-            val out = proc.inputStream.bufferedReader().use { it.readText() }.trimEnd().take(6000)
+            val finished = proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)
             if (!finished) {
                 proc.destroyForcibly()
-                ShellResult(124, "$out\n[timeout 15s]".trim(), System.currentTimeMillis() - start)
+            }
+            readerThread.join(1000)
+            val out = synchronized(buf) {
+                val raw = buf.toString().trimEnd()
+                if (raw.length > maxOutputChars) raw.takeLast(maxOutputChars) else raw
+            }
+            if (!finished) {
+                ShellResult(124, "$out\n[timeout ${timeoutSeconds}s]".trim(), System.currentTimeMillis() - start)
             } else {
                 ShellResult(proc.exitValue(), out.ifBlank { "(sin salida · código ${proc.exitValue()})" }, System.currentTimeMillis() - start)
             }

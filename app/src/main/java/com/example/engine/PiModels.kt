@@ -331,6 +331,8 @@ data class PiUiState(
     val extensions: List<PiExtensionItem> = emptyList(),
     val extStatusPills: List<PiExtStatusPill> = emptyList(),
     val extWidgets: List<PiExtWidget> = emptyList(),
+    val bansosInstallBusy: Boolean = false,
+    val bansosInstallStatus: String = "",
     val skills: List<PiSkillItem> = emptyList(),
     val attachments: List<PiAttachment> = emptyList(),
     val paletteOpen: Boolean = false,

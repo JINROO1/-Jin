@@ -450,6 +450,14 @@ private fun PiTerminalAppShell(
                 discoveredTools = state.mcpTools,
                 extensions = state.extensions,
                 skills = state.skills,
+                rootfsInstalled = state.envDiagnostics?.rootfsInstalled == true,
+                distroLabel = state.distro.label,
+                bansosInstallBusy = state.bansosInstallBusy,
+                bansosInstallStatus = state.bansosInstallStatus,
+                onOpenLinuxEnv = {
+                    vm.setMcpDialogOpen(false)
+                    vm.selectTab(PiTab.ENTORNO)
+                },
                 onAddServer = vm::addMcpServer,
                 onToggleServer = vm::toggleMcpServer,
                 onDeleteServer = vm::deleteMcpServer,

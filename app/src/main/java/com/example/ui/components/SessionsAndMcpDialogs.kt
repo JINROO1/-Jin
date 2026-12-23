@@ -282,6 +282,11 @@ fun McpAndSkillsDialog(
     discoveredTools: List<McpToolDef>,
     extensions: List<PiExtensionItem>,
     skills: List<PiSkillItem>,
+    rootfsInstalled: Boolean = false,
+    distroLabel: String = "Linux",
+    bansosInstallBusy: Boolean = false,
+    bansosInstallStatus: String = "",
+    onOpenLinuxEnv: () -> Unit = {},
     onAddServer: (name: String, urlOrCmd: String, token: String?, transport: String) -> Unit,
     onToggleServer: (String, Boolean) -> Unit,
     onDeleteServer: (String) -> Unit,
@@ -491,38 +496,106 @@ fun McpAndSkillsDialog(
                     }
                 }
                 val bansosInstalled = extensions.any { it.id == "ext_pi_bansos" }
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .minimumInteractiveComponentSize()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(if (bansosInstalled) palette.accents.green.copy(alpha = 0.14f) else palette.accents.cyan.copy(alpha = 0.16f))
-                        .border(
-                            1.dp,
-                            if (bansosInstalled) palette.accents.green.copy(alpha = 0.65f) else palette.accents.cyan.copy(alpha = 0.65f),
-                            RoundedCornerShape(8.dp)
+                if (!rootfsInstalled) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(palette.accents.amber.copy(alpha = 0.10f))
+                            .border(1.dp, palette.accents.amber.copy(alpha = 0.50f), RoundedCornerShape(8.dp))
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            "🔒 pi-bansos bloqueado · requiere Linux instalado",
+                            fontFamily = JetBrainsMonoFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.5.sp,
+                            color = palette.accents.amber,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
-                        .clickable {
-                            onInstallPiBansos()
-                            onDismiss()
+                        Text(
+                            "Instala primero una distribución Linux ($distroLabel) en «entorno». Luego pi-bansos instalará Node.js >= 22, npm y bansos-router automáticamente antes de activarse.",
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 9.5.sp,
+                            color = palette.dim
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(palette.accents.amber.copy(alpha = 0.20f))
+                                .border(1.dp, palette.accents.amber.copy(alpha = 0.65f), RoundedCornerShape(7.dp))
+                                .clickable {
+                                    onDismiss()
+                                    onOpenLinuxEnv()
+                                }
+                                .testTag("ext_bansos_requires_linux_btn")
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                "◫ ir a «entorno» a instalar Linux",
+                                fontFamily = JetBrainsMonoFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.5.sp,
+                                color = palette.accents.amber,
+                                maxLines = 1,
+                                softWrap = false
+                            )
                         }
-                        .testTag("ext_install_bansos_btn")
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = if (bansosInstalled) {
-                            "✔ pi-bansos instalado (reinstalar / abrir /bansos)"
-                        } else {
-                            "⚡ instalar extensión pi-bansos completa (router + UI)"
-                        },
-                        fontFamily = JetBrainsMonoFamily,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 10.5.sp,
-                        color = if (bansosInstalled) palette.accents.green else palette.accents.cyan,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    }
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(
+                                if (bansosInstalled) palette.accents.green.copy(alpha = 0.14f)
+                                else palette.accents.cyan.copy(alpha = 0.14f)
+                            )
+                            .border(
+                                1.dp,
+                                if (bansosInstalled) palette.accents.green.copy(alpha = 0.65f)
+                                else palette.accents.cyan.copy(alpha = 0.65f),
+                                RoundedCornerShape(8.dp)
+                            )
+                            .clickable(enabled = !bansosInstallBusy) {
+                                onInstallPiBansos()
+                            }
+                            .testTag("ext_install_bansos_btn")
+                            .padding(horizontal = 10.dp, vertical = 9.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Text(
+                            text = when {
+                                bansosInstallBusy -> "⏳ instalando dependencias de pi-bansos…"
+                                bansosInstalled -> "✔ pi-bansos instalado (reinstalar deps / verificar)"
+                                else -> "⚡ instalar dependencias + pi-bansos completo"
+                            },
+                            fontFamily = JetBrainsMonoFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.5.sp,
+                            color = if (bansosInstalled) palette.accents.green else palette.accents.cyan,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = if (bansosInstallBusy && bansosInstallStatus.isNotBlank()) {
+                                bansosInstallStatus
+                            } else {
+                                "Rootfs listo · instala Node.js ≥ 22, npm, bansos-router y luego registra /bansos"
+                            },
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 9.sp,
+                            color = palette.dim,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
                 Box(
                     modifier = Modifier

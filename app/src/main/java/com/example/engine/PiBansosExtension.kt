@@ -1,6 +1,7 @@
 package com.example.engine
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -8,6 +9,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Implementación completa de la extensión `pi-bansos` (pi-bansos-router) para Android:
@@ -45,7 +47,7 @@ object PiBansosExtension {
         commands = listOf(
             PiExtensionCommand(
                 cmd = "/bansos",
-                description = "[pi-bansos] router gratuito (status | models | ping | use | start | refresh | doctor)",
+                description = "[pi-bansos] router gratuito (status | models | ping | use | start | stop | logs | refresh | doctor)",
                 actionType = "builtin",
                 payload = "bansos:cmd"
             ),
@@ -120,6 +122,163 @@ object PiBansosExtension {
         )
     )
 
+    private val managedDaemon = AtomicReference<Process?>(null)
+    private val daemonLogRing = ArrayDeque<String>(120)
+
+    fun dependencyInstallCommand(distro: LinuxDistro): String = when (distro) {
+        LinuxDistro.ALPINE_321 -> """
+            set -e
+            echo "[1/4] Instalando Node.js, npm, curl, ca-certificates y git (Alpine)..."
+            apk update && apk add --no-cache nodejs npm curl ca-certificates git bash
+            NODE_MAJ=${'$'}(node -p "parseInt(process.versions.node.split('.')[0], 10)" 2>/dev/null || echo 0)
+            echo "[node] ${'$'}(node -v 2>/dev/null || echo no-node)"
+            if [ "${'$'}NODE_MAJ" -lt 22 ]; then
+              echo "ERROR: pi-bansos requiere Node.js >= 22 (detectado: ${'$'}(node -v 2>/dev/null || echo ninguno))"
+              exit 11
+            fi
+            echo "[2/4] Instalando bansos-router globalmente con npm..."
+            npm install -g --no-audit --no-fund bansos-router
+            command -v bansos >/dev/null 2>&1 || { echo "ERROR: comando bansos no encontrado tras npm install -g bansos-router"; exit 12; }
+            echo "[3/4] Verificando CLI bansos..."
+            bansos --version 2>/dev/null || bansos --help >/dev/null 2>&1 || true
+            echo "[4/4] Dependencias listas en ${'$'}(command -v bansos)"
+        """.trimIndent()
+        LinuxDistro.DEBIAN_BOOKWORM -> """
+            set -e
+            export DEBIAN_FRONTEND=noninteractive
+            echo "[1/4] Instalando curl, ca-certificates, gnupg y git (Ubuntu/Debian)..."
+            apt-get update && apt-get install -y --no-install-recommends curl ca-certificates gnupg git bash
+            NEED_NODE22=1
+            if command -v node >/dev/null 2>&1; then
+              NODE_MAJ=${'$'}(node -p "parseInt(process.versions.node.split('.')[0], 10)" 2>/dev/null || echo 0)
+              if [ "${'$'}NODE_MAJ" -ge 22 ]; then
+                NEED_NODE22=0
+                echo "[node] Ya instalado ${'$'}(node -v)"
+              fi
+            fi
+            if [ "${'$'}NEED_NODE22" = "1" ]; then
+              echo "[2/4] Configurando repositorio Node.js 22.x (NodeSource)..."
+              curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+              apt-get install -y --no-install-recommends nodejs
+            fi
+            NODE_MAJ=${'$'}(node -p "parseInt(process.versions.node.split('.')[0], 10)" 2>/dev/null || echo 0)
+            echo "[node] ${'$'}(node -v 2>/dev/null || echo no-node)"
+            if [ "${'$'}NODE_MAJ" -lt 22 ]; then
+              echo "ERROR: pi-bansos requiere Node.js >= 22 (detectado: ${'$'}(node -v 2>/dev/null || echo ninguno))"
+              exit 11
+            fi
+            echo "[3/4] Instalando bansos-router globalmente con npm..."
+            npm install -g --no-audit --no-fund bansos-router
+            command -v bansos >/dev/null 2>&1 || { echo "ERROR: comando bansos no encontrado tras npm install -g bansos-router"; exit 12; }
+            echo "[4/4] Verificando CLI bansos..."
+            bansos --version 2>/dev/null || bansos --help >/dev/null 2>&1 || true
+            echo "[4/4] Dependencias listas en ${'$'}(command -v bansos)"
+        """.trimIndent()
+    }
+
+    private fun appendDaemonLog(line: String) {
+        synchronized(daemonLogRing) {
+            if (daemonLogRing.size >= 120) daemonLogRing.removeFirst()
+            daemonLogRing.addLast(line)
+        }
+    }
+
+    fun recentDaemonLogs(): String = synchronized(daemonLogRing) {
+        daemonLogRing.joinToString("\n").ifBlank { "(sin registros recientes del daemon bansosd)" }
+    }
+
+    fun stopManagedDaemon(): Boolean {
+        val prev = managedDaemon.getAndSet(null) ?: return false
+        runCatching { prev.destroyForcibly() }
+        appendDaemonLog("[bansosd] daemon detenido")
+        return true
+    }
+
+    suspend fun startManagedDaemon(launchPlan: LaunchPlan): Boolean = withContext(Dispatchers.IO) {
+        if (probeLocalDaemon().alive) return@withContext true
+        stopManagedDaemon()
+        val hasBansos = AndroidLinuxEnv.executeInRootfs(
+            launchPlan,
+            "command -v bansos >/dev/null 2>&1 && echo YES || echo NO",
+            timeoutSeconds = 12L
+        ).output.contains("YES")
+        if (!hasBansos) return@withContext false
+
+        runCatching {
+            val pb = AndroidLinuxEnv.buildRootfsProcessBuilder(launchPlan, "exec bansos start 2>&1")
+            val proc = pb.start()
+            managedDaemon.set(proc)
+            appendDaemonLog("[bansosd] iniciando bansos start en $LOCAL_DAEMON_BASE...")
+            Thread {
+                runCatching {
+                    proc.inputStream.bufferedReader().use { br ->
+                        while (true) {
+                            val line = br.readLine() ?: break
+                            appendDaemonLog(line)
+                        }
+                    }
+                }
+            }.apply {
+                isDaemon = true
+                start()
+            }
+            for (attempt in 0 until 10) {
+                delay(400L)
+                if (probeLocalDaemon().alive) return@withContext true
+                if (!proc.isAlive) break
+            }
+            // Fallback por si bansos requiere --bg en su versión instalada
+            AndroidLinuxEnv.executeInRootfs(
+                launchPlan,
+                "bansos start --bg 2>&1 || true",
+                timeoutSeconds = 15L
+            )
+            delay(600L)
+            probeLocalDaemon().alive
+        }.getOrDefault(false)
+    }
+
+    suspend fun installDependenciesAndStartDaemon(
+        distro: LinuxDistro,
+        diag: LinuxEnvDiagnostics,
+        launchPlan: LaunchPlan?,
+        onProgress: (String) -> Unit
+    ): Result<String> = withContext(Dispatchers.IO) {
+        if (!diag.rootfsInstalled || launchPlan == null) {
+            return@withContext Result.failure(
+                IllegalStateException("Instala primero una distribución Linux (${distro.label}) en «entorno».")
+            )
+        }
+        onProgress("instalando Node.js >= 22, npm, curl y bansos-router en ${distro.key}…")
+        val cmd = dependencyInstallCommand(distro)
+        val res = AndroidLinuxEnv.executeInRootfs(
+            plan = launchPlan,
+            command = cmd,
+            timeoutSeconds = 300L,
+            maxOutputChars = 8000,
+            onOutputLine = { line ->
+                val clean = line.trim()
+                if (clean.isNotEmpty()) onProgress(clean)
+            }
+        )
+        if (res.exitCode != 0) {
+            return@withContext Result.failure(
+                IllegalStateException("Falló instalación de dependencias (código ${res.exitCode}):\n${res.output}")
+            )
+        }
+        onProgress("iniciando daemon bansos-router (:17070)…")
+        val daemonUp = startManagedDaemon(launchPlan)
+        val summary = buildString {
+            appendLine(res.output)
+            appendLine()
+            append(
+                if (daemonUp) "✔ Daemon bansos-router activo en $LOCAL_DAEMON_BASE"
+                else "✔ Dependencias y bansos-router instalados (inicia daemon cuando quieras con /bansos start)"
+            )
+        }
+        Result.success(summary.trim())
+    }
+
     internal suspend fun executeBuiltin(
         target: String,
         payloadJson: JSONObject,
@@ -146,7 +305,9 @@ object PiBansosExtension {
             "refresh" -> buildRefreshResponse()
             "use" -> buildUseResponse(arg)
             "start" -> buildStartResponse(diag, launchPlan)
-            "setup" -> buildSetupResponse(diag)
+            "stop" -> buildStopResponse(diag, launchPlan)
+            "logs" -> buildLogsResponse()
+            "setup" -> buildSetupResponse(diag, launchPlan)
             "doctor" -> buildDoctorResponse(diag, launchPlan)
             "help" -> buildHelpResponse()
             else -> buildStatusResponse(unknownSub = sub)
@@ -452,35 +613,62 @@ object PiBansosExtension {
             )
         }
 
-        val checkCmd = "if command -v bansos >/dev/null 2>&1; then bansos start --bg && sleep 1 && echo BANSOS_STARTED; " +
+        val checkCmd = "if command -v bansos >/dev/null 2>&1; then echo BANSOS_CLI_OK; " +
             "elif command -v npm >/dev/null 2>&1; then echo NPM_READY; else echo NO_NODE; fi"
-        val res = AndroidLinuxEnv.executeInRootfs(launchPlan, checkCmd)
+        val res = AndroidLinuxEnv.executeInRootfs(launchPlan, checkCmd, timeoutSeconds = 20L)
         val out = res.output.trim()
-        val postProbe = probeLocalDaemon()
         return when {
-            postProbe.alive || out.contains("BANSOS_STARTED") -> {
-                buildStatusResponse()
+            out.contains("BANSOS_CLI_OK") -> {
+                val started = startManagedDaemon(launchPlan)
+                val postProbe = probeLocalDaemon()
+                if (started || postProbe.alive) {
+                    buildStatusResponse()
+                } else {
+                    val rows = listOf(
+                        PiExtWidgetRow("bansos CLI", "✔ instalado en rootfs", "green"),
+                        PiExtWidgetRow("daemon :17070", "no respondió tras arranque", "amber"),
+                        PiExtWidgetRow("logs", recentDaemonLogs().lines().lastOrNull().orEmpty().take(120), "dim")
+                    )
+                    buildUiResult(
+                        text = "bansos está instalado pero el daemon no respondió en :17070.\n${recentDaemonLogs()}",
+                        pillLabel = "bansos:err",
+                        pillAccent = "amber",
+                        widget = buildMainWidget("daemon err", "amber", rows.take(2)),
+                        card = ExtUiCardSpec(
+                            title = "Daemon bansosd no respondió",
+                            subtitle = "127.0.0.1:17070",
+                            badge = "revisar logs",
+                            accent = "amber",
+                            body = recentDaemonLogs(),
+                            rows = rows,
+                            actions = listOf(
+                                PiExtWidgetAction("ver logs", "/bansos logs", "pri"),
+                                PiExtWidgetAction("usar Zen directo", "/bansos use zen", "green")
+                            )
+                        )
+                    )
+                }
             }
             out.contains("NPM_READY") -> {
                 val rows = listOf(
                     PiExtWidgetRow("Node/npm en PRoot", "✔ detectado", "green"),
                     PiExtWidgetRow("paquete", "bansos-router (npm) no instalado aún", "amber"),
-                    PiExtWidgetRow("comando", "/linux npm i -g bansos-router && bansos start --bg", "pri")
+                    PiExtWidgetRow("comando", "/linux npm i -g bansos-router", "pri")
                 )
                 buildUiResult(
-                    text = "npm está listo en PRoot. Instala el daemon con: /linux npm i -g bansos-router && bansos start --bg",
+                    text = "npm está listo en PRoot. Instala bansos-router o reinstala pi-bansos desde /extensions.",
                     pillLabel = "bansos:setup",
                     pillAccent = "amber",
                     widget = buildMainWidget("setup npm", "amber", rows.take(2)),
                     card = ExtUiCardSpec(
                         title = "Instalar bansos-router en PRoot",
                         subtitle = "Node/npm detectado en rootfs",
-                        badge = "1 paso",
+                        badge = "dependencia",
                         accent = "amber",
-                        body = "Ejecuta el comando en PRoot para instalar y arrancar el daemon en segundo plano (127.0.0.1:17070).",
+                        body = "Ejecuta el instalador en /extensions o el comando en PRoot para instalar bansos-router.",
                         rows = rows,
                         actions = listOf(
-                            PiExtWidgetAction("instalar en Linux", "/linux npm i -g bansos-router && bansos start --bg", "green"),
+                            PiExtWidgetAction("instalar en Linux", "/linux npm i -g --no-audit --no-fund bansos-router", "green"),
                             PiExtWidgetAction("usar Zen mientras", "/bansos use zen", "cyan")
                         )
                     )
@@ -489,23 +677,23 @@ object PiBansosExtension {
             else -> {
                 val rows = listOf(
                     PiExtWidgetRow("rootfs", if (diag.rootfsInstalled) "✔ instalado" else "✖ pendiente", "pri"),
-                    PiExtWidgetRow("Node.js", "no encontrado en PATH del rootfs", "amber"),
+                    PiExtWidgetRow("Node.js", "no encontrado (>= 22 requerido)", "amber"),
                     PiExtWidgetRow("salida", out.take(180).ifBlank { "(sin salida)" }, "dim")
                 )
                 buildUiResult(
-                    text = "Node.js >= 22 no encontrado en PRoot. Instala nodejs en rootfs o usa /bansos use zen.",
+                    text = "Node.js >= 22 no encontrado en PRoot. Reinstala pi-bansos desde /extensions para instalar dependencias.",
                     pillLabel = "bansos:zen",
                     pillAccent = "amber",
                     widget = buildMainWidget("falta node", "amber", rows.take(2)),
                     card = ExtUiCardSpec(
-                        title = "Node.js requerido para bansosd",
-                        subtitle = "Debian / PRoot",
+                        title = "Node.js >= 22 requerido para bansosd",
+                        subtitle = "Linux PRoot",
                         badge = "setup",
                         accent = "amber",
-                        body = "Para ejecutar el proxy local `bansos-router` hace falta Node >= 22.5 en el rootfs Linux. Puedes usar OpenCode Zen directo mientras tanto.",
+                        body = "Reinstala pi-bansos desde /extensions para instalar Node.js >= 22, npm y bansos-router automáticamente.",
                         rows = rows,
                         actions = listOf(
-                            PiExtWidgetAction("instalar nodejs+bansos", "/linux apt-get update && apt-get install -y nodejs npm && npm i -g bansos-router", "pri"),
+                            PiExtWidgetAction("abrir /extensions", "/extensions", "pri"),
                             PiExtWidgetAction("usar Zen directo", "/bansos use zen", "green")
                         )
                     )
@@ -514,8 +702,67 @@ object PiBansosExtension {
         }
     }
 
-    private suspend fun buildSetupResponse(diag: LinuxEnvDiagnostics): JSONObject =
-        buildDoctorResponse(diag, null)
+    private suspend fun buildStopResponse(diag: LinuxEnvDiagnostics, launchPlan: LaunchPlan?): JSONObject {
+        val stoppedManaged = stopManagedDaemon()
+        if (diag.rootfsInstalled && launchPlan != null) {
+            AndroidLinuxEnv.executeInRootfs(
+                launchPlan,
+                "bansos stop 2>/dev/null || pkill -f bansos-router 2>/dev/null || true",
+                timeoutSeconds = 10L
+            )
+        }
+        val alive = probeLocalDaemon().alive
+        val rows = listOf(
+            PiExtWidgetRow("daemon :17070", if (alive) "aún activo externamente" else "✔ detenido", if (alive) "amber" else "green"),
+            PiExtWidgetRow("proceso gestionado", if (stoppedManaged) "cerrado" else "no estaba gestionado", "dim")
+        )
+        return buildUiResult(
+            text = if (alive) "bansosd sigue respondiendo externamente en :17070" else "Daemon bansos-router detenido.",
+            pillLabel = if (alive) "bansos:ON" else "bansos",
+            pillAccent = if (alive) "amber" else "cyan",
+            widget = buildMainWidget(if (alive) "activo" else "detenido", if (alive) "amber" else "cyan", rows),
+            card = ExtUiCardSpec(
+                title = "Control de daemon pi-bansos",
+                subtitle = LOCAL_DAEMON_BASE,
+                badge = if (alive) "activo" else "detenido",
+                accent = if (alive) "amber" else "cyan",
+                rows = rows,
+                actions = listOf(
+                    PiExtWidgetAction("iniciar", "/bansos start", "green"),
+                    PiExtWidgetAction("estado", "/bansos status", "cyan")
+                )
+            )
+        )
+    }
+
+    private fun buildLogsResponse(): JSONObject {
+        val logs = recentDaemonLogs()
+        val rows = listOf(
+            PiExtWidgetRow("fuente", "bansosd (:17070)", "pri"),
+            PiExtWidgetRow("líneas", "${logs.lines().size}", "dim")
+        )
+        return buildUiResult(
+            text = logs,
+            pillLabel = "bansos",
+            pillAccent = "cyan",
+            widget = buildMainWidget("logs", "cyan", rows),
+            card = ExtUiCardSpec(
+                title = "Registros de bansosd",
+                subtitle = LOCAL_DAEMON_BASE,
+                badge = "logs",
+                accent = "cyan",
+                body = logs.takeLast(1800),
+                rows = rows,
+                actions = listOf(
+                    PiExtWidgetAction("estado", "/bansos status", "cyan"),
+                    PiExtWidgetAction("detener", "/bansos stop", "amber")
+                )
+            )
+        )
+    }
+
+    private suspend fun buildSetupResponse(diag: LinuxEnvDiagnostics, launchPlan: LaunchPlan?): JSONObject =
+        buildDoctorResponse(diag, launchPlan)
 
     private suspend fun buildDoctorResponse(diag: LinuxEnvDiagnostics, launchPlan: LaunchPlan?): JSONObject {
         val local = probeLocalDaemon()
@@ -561,12 +808,14 @@ object PiBansosExtension {
             PiExtWidgetRow("/bansos models", "Lista modelos gratuitos disponibles", "pri"),
             PiExtWidgetRow("/bansos ping", "Mide latencia real hacia cada fuente", "amber"),
             PiExtWidgetRow("/bansos use [mod]", "Activa Bansos Router o Zen como proveedor", "green"),
-            PiExtWidgetRow("/bansos start", "Arranca/instala bansosd en PRoot Linux", "violet"),
+            PiExtWidgetRow("/bansos start", "Arranca el daemon bansosd en PRoot Linux", "violet"),
+            PiExtWidgetRow("/bansos stop", "Detiene el daemon bansosd gestionado", "amber"),
+            PiExtWidgetRow("/bansos logs", "Muestra los logs recientes de bansosd", "dim"),
             PiExtWidgetRow("/bansos refresh", "Refresca catálogo de modelos", "cyan"),
             PiExtWidgetRow("/bansos doctor", "Diagnóstico completo de entorno y red", "pri")
         )
         return buildUiResult(
-            text = "Comandos pi-bansos: status, models, ping, use [modelo], start, refresh, doctor",
+            text = "Comandos pi-bansos: status, models, ping, use [modelo], start, stop, logs, refresh, doctor",
             pillLabel = "bansos",
             pillAccent = "cyan",
             widget = buildMainWidget("ayuda", "cyan", rows.take(3)),

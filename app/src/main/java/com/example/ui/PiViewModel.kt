@@ -213,6 +213,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         PiBackgroundService.setStopListener(null)
         agentClient.cancelActiveCall()
+        PiBansosExtension.stopManagedDaemon()
         ptyObserverJob?.cancel()
         ptySessions.values.forEach { it.stop() }
         PiBackgroundService.stop(getApplication())
@@ -221,7 +222,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun syncBgServiceIdle() {
         val anyPtyRunning = ptySessions.values.any { it.state.value.running }
-        if (!_state.value.busy && !_state.value.rootfsBusy && !anyPtyRunning) {
+        if (!_state.value.busy && !_state.value.rootfsBusy && !_state.value.bansosInstallBusy && !anyPtyRunning) {
             PiBackgroundService.stop(getApplication())
         }
     }
@@ -678,22 +679,133 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun installPiBansosExtension() {
-        val item = PiBansosExtension.buildExtensionItem()
-        val next = extensionStore.addOrReplaceExtension(item)
-        runtimeExtPills.remove(item.id)
-        runtimeExtWidgets.remove(item.id)
-        _state.update { it.copy(extensions = next) }
-        syncExtensionUi(next)
-        PiSoundSynth.chime()
-        showToast("pi-bansos instalado (/bansos)", "⚡")
-        if (!_state.value.busy) {
-            submit("/bansos status")
+        if (_state.value.bansosInstallBusy) return
+        val distro = _state.value.distro
+        val diag = AndroidLinuxEnv.inspect(getApplication(), distro)
+        rebuildLaunchPlan(distro = distro, diag = diag)
+
+        if (!diag.rootfsInstalled) {
+            PiSoundSynth.err()
+            val msg = "pi-bansos requiere una distribución Linux instalada (${distro.label}). Ve a «entorno» e instala Alpine o Ubuntu primero."
+            appendEntry(TermEntry.SysMsg(uid(), msg, isError = true))
+            showToast("instala primero Linux en «entorno»", "🔒", isWarning = true)
+            _state.update { it.copy(mcpDialogOpen = false, paletteOpen = false) }
+            selectTab(PiTab.ENTORNO)
+            return
+        }
+
+        val plan = _state.value.launchPlan
+        if (plan == null || (_state.value.backend == LinuxBackend.PROOT && !diag.prootBinaryPresent && !diag.hasRoot)) {
+            PiSoundSynth.err()
+            val msg = "No se puede instalar dependencias de pi-bansos: libproot.so no está disponible en ${diag.primaryAbi}."
+            appendEntry(TermEntry.SysMsg(uid(), msg, isError = true))
+            showToast("PRoot/chroot no disponible en este dispositivo", "✖", isError = true)
+            return
+        }
+
+        val toolId = uid()
+        val startMs = System.currentTimeMillis()
+        val logBuilder = StringBuilder()
+        appendEntry(
+            TermEntry.ToolBlock(
+                id = toolId,
+                kind = ToolKind.BASH,
+                icon = "⚡",
+                name = "pi-bansos setup",
+                detail = "${distro.key}: Node.js >= 22 + npm + bansos-router",
+                badgeText = "instalando…",
+                badgeKind = BadgeKind.RUN,
+                rawOutput = "preparando instalación de dependencias en ${distro.label}…",
+                isOpen = true
+            )
+        )
+        _state.update {
+            it.copy(
+                bansosInstallBusy = true,
+                bansosInstallStatus = "instalando Node.js >= 22 + bansos-router en ${distro.key}…"
+            )
+        }
+        PiBackgroundService.updateStatus(getApplication(), "Instalando dependencias de pi-bansos…")
+
+        viewModelScope.launch {
+            try {
+                val res = PiBansosExtension.installDependenciesAndStartDaemon(
+                    distro = distro,
+                    diag = diag,
+                    launchPlan = plan,
+                    onProgress = { line ->
+                        synchronized(logBuilder) {
+                            logBuilder.appendLine(line)
+                        }
+                        val preview = synchronized(logBuilder) { logBuilder.toString().trimEnd().takeLast(6000) }
+                        _state.update { st ->
+                            st.copy(
+                                bansosInstallStatus = line.take(96),
+                                entries = st.entries.map { e ->
+                                    if (e is TermEntry.ToolBlock && e.id == toolId) e.copy(rawOutput = preview) else e
+                                }
+                            )
+                        }
+                    }
+                )
+                val duration = System.currentTimeMillis() - startMs
+                val updatedDiag = AndroidLinuxEnv.inspect(getApplication(), distro)
+                rebuildLaunchPlan(distro = distro, diag = updatedDiag)
+
+                if (res.isSuccess) {
+                    val out = res.getOrThrow()
+                    updateToolBlock(toolId, true, "✔ deps+ext", out, "", duration)
+
+                    val item = PiBansosExtension.buildExtensionItem()
+                    val next = extensionStore.addOrReplaceExtension(item)
+                    runtimeExtPills.remove(item.id)
+                    runtimeExtWidgets.remove(item.id)
+                    _state.update {
+                        it.copy(
+                            extensions = next,
+                            bansosInstallBusy = false,
+                            bansosInstallStatus = "✔ pi-bansos instalado",
+                            mcpDialogOpen = false
+                        )
+                    }
+                    syncExtensionUi(next)
+                    PiSoundSynth.chime()
+                    showToast("dependencias y pi-bansos instalados (/bansos)", "⚡")
+                    if (!_state.value.busy) {
+                        submit("/bansos status")
+                    }
+                } else {
+                    val errText = res.exceptionOrNull()?.message ?: "error instalando dependencias de pi-bansos"
+                    updateToolBlock(toolId, false, "✖ error", errText, "", duration)
+                    _state.update {
+                        it.copy(
+                            bansosInstallBusy = false,
+                            bansosInstallStatus = "error instalando dependencias"
+                        )
+                    }
+                    PiSoundSynth.err()
+                    appendEntry(TermEntry.SysMsg(uid(), "pi-bansos NO se instaló porque fallaron sus dependencias en Linux.", isError = true))
+                    showToast("falló instalación de dependencias", "✖", isError = true)
+                }
+            } finally {
+                _state.update { it.copy(bansosInstallBusy = false) }
+                syncBgServiceIdle()
+            }
         }
     }
 
     fun toggleExtension(id: String, enabled: Boolean) {
+        if (id == PiBansosExtension.EXTENSION_ID && enabled) {
+            val diag = AndroidLinuxEnv.inspect(getApplication(), _state.value.distro)
+            if (!diag.rootfsInstalled) {
+                PiSoundSynth.err()
+                showToast("pi-bansos requiere rootfs Linux instalado", "🔒", isWarning = true)
+                return
+            }
+        }
         val next = extensionStore.toggleExtension(id, enabled)
         if (!enabled) {
+            if (id == PiBansosExtension.EXTENSION_ID) PiBansosExtension.stopManagedDaemon()
             runtimeExtPills.remove(id)
             runtimeExtWidgets.remove(id)
         }
@@ -703,6 +815,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteExtension(id: String) {
+        if (id == PiBansosExtension.EXTENSION_ID) PiBansosExtension.stopManagedDaemon()
         val next = extensionStore.deleteExtension(id)
         runtimeExtPills.remove(id)
         runtimeExtWidgets.remove(id)
@@ -1191,9 +1304,17 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         val distro = _state.value.distro
         val targetDir = File(getApplication<Application>().filesDir, "rootfs/${distro.key}")
         viewModelScope.launch {
+            PiBansosExtension.stopManagedDaemon()
             val ok = withContext(Dispatchers.IO) { RootfsInstaller.deleteRootfs(targetDir) }
             val nextDiag = AndroidLinuxEnv.inspect(getApplication(), distro)
             rebuildLaunchPlan(distro = distro, diag = nextDiag)
+            if (ok && !nextDiag.rootfsInstalled && _state.value.extensions.any { it.id == PiBansosExtension.EXTENSION_ID }) {
+                val nextExts = extensionStore.deleteExtension(PiBansosExtension.EXTENSION_ID)
+                runtimeExtPills.remove(PiBansosExtension.EXTENSION_ID)
+                runtimeExtWidgets.remove(PiBansosExtension.EXTENSION_ID)
+                _state.update { it.copy(extensions = nextExts) }
+                syncExtensionUi(nextExts)
+            }
             _state.update { it.copy(rootfsStatus = if (ok) "rootfs ${distro.key} eliminado" else "no se pudo eliminar") }
             showToast(if (ok) "rootfs ${distro.key} eliminado" else "error eliminando rootfs", if (ok) "⌫" else "✖", isError = !ok)
         }
@@ -2035,7 +2156,12 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             PaletteAction("open_sessions", "◫", "Sesiones & importar carpeta", "multi") { setSessionsDialogOpen(true) },
             PaletteAction("open_mcp", "⚡", "Servidores MCP", "/mcp") { setMcpDialogOpen(true, initialTab = 0) },
             PaletteAction("open_ext", "⚡", "Extensiones Pi", "/extensions") { setMcpDialogOpen(true, initialTab = 1) },
-            PaletteAction("install_bansos", "⚡", "Instalar / abrir pi-bansos", "/bansos") { installPiBansosExtension() },
+            PaletteAction(
+                "install_bansos",
+                "⚡",
+                "Instalar / abrir pi-bansos",
+                if (_state.value.envDiagnostics?.rootfsInstalled == true) "/bansos" else "requiere Linux"
+            ) { installPiBansosExtension() },
             PaletteAction("reload_ext", "↻", "Recargar extensiones & skills", "/reload") { reloadExtensionsAndContext() },
             PaletteAction("cmd_tree", "⑂", "Árbol de sesión & fork", "/tree") { submit("/tree") },
             PaletteAction("cmd_thinking", "◉", "Ciclar razonamiento (/thinking)", _state.value.providerConfig.thinkingLevel) {
