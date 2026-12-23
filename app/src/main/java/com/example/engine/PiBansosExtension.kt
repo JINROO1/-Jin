@@ -285,9 +285,20 @@ object PiBansosExtension {
         }
     }
 
+    private suspend fun cleanupStaleBansos(launchPlan: LaunchPlan, bansosPath: String) {
+        appendDaemonLog("[bansosd] limpiando posible proceso/PID huérfano…")
+        val cleanCmd = "$BANSOS_PATH_EXPORT; " +
+            "'$bansosPath' stop >/dev/null 2>&1 || true; " +
+            "pkill -f 'bansos-router|bansosd' >/dev/null 2>&1 || true; " +
+            "rm -f /root/.bansos/*.pid /root/.bansos/*.lock /root/.config/bansos*/*.pid /tmp/bansos*.pid /tmp/bansosd.log 2>/dev/null || true; " +
+            "sleep 1"
+        AndroidLinuxEnv.executeInRootfs(launchPlan, cleanCmd, timeoutSeconds = 12L)
+    }
+
     suspend fun startManagedDaemon(launchPlan: LaunchPlan): Boolean = withContext(Dispatchers.IO) {
         // Nunca matar un daemon que ya esté sano en :17070
-        if (probeLocalDaemon().alive) return@withContext true
+        val initial = probeLocalDaemon()
+        if (initial.alive) return@withContext true
 
         val prev = managedDaemon.get()
         if (prev != null && !prev.isAlive) {
@@ -310,22 +321,53 @@ object PiBansosExtension {
             appendDaemonLog("[bansosd] iniciando $bansosPath start --bg en $LOCAL_DAEMON_BASE...")
             val bgCmd = "$BANSOS_PATH_EXPORT; rm -f /tmp/bansosd.log 2>/dev/null || true; " +
                 "('$bansosPath' start --bg >/tmp/bansosd.log 2>&1 </dev/null &) ; " +
-                "sleep 1; tail -n 10 /tmp/bansosd.log 2>/dev/null || true"
+                "sleep 1; tail -n 12 /tmp/bansosd.log 2>/dev/null || true"
             val bgRes = AndroidLinuxEnv.executeInRootfs(
                 launchPlan,
                 bgCmd,
                 timeoutSeconds = 12L
             )
-            if (bgRes.output.isNotBlank() && !bgRes.output.startsWith("(sin salida")) {
-                bgRes.output.lines().forEach { appendDaemonLog(it) }
+            val bgOut = bgRes.output
+            if (bgOut.isNotBlank() && !bgOut.startsWith("(sin salida")) {
+                bgOut.lines().forEach { appendDaemonLog(it) }
             }
-            // Esperar hasta 18s (Node 22 en PRoot/CHRoot puede tardar varios segundos en abrir :17070)
-            for (attempt in 0 until 36) {
-                if (probeLocalDaemon().alive) {
+
+            // Si dice "already running", verificar brevemente y diagnosticar PID huérfano vs bloqueo loopback
+            val reportedAlreadyRunning = bgOut.contains("already running", ignoreCase = true)
+            val waitCycles = if (reportedAlreadyRunning) 6 else 36
+            for (attempt in 0 until waitCycles) {
+                val p = probeLocalDaemon()
+                if (p.alive) {
                     appendDaemonLog("[bansosd] daemon respondiendo en $LOCAL_DAEMON_BASE tras intento --bg")
                     return@withContext true
                 }
                 delay(500L)
+            }
+
+            if (reportedAlreadyRunning) {
+                val rootfsCheck = AndroidLinuxEnv.executeInRootfs(
+                    launchPlan,
+                    "$BANSOS_PATH_EXPORT; curl -fsS -m 2 $LOCAL_DAEMON_BASE/v1/models 2>/dev/null | head -c 120 || curl -fsS -m 2 $LOCAL_DAEMON_BASE/healthz 2>/dev/null | head -c 120 || echo ROOTFS_UNREACHABLE",
+                    timeoutSeconds = 8L
+                ).output.trim()
+                if (rootfsCheck.isNotBlank() && !rootfsCheck.contains("ROOTFS_UNREACHABLE")) {
+                    appendDaemonLog("[bansosd] responde dentro de rootfs pero Android no alcanzó :17070 (${probeLocalDaemon().detail})")
+                } else {
+                    appendDaemonLog("[bansosd] 'already running' sin respuesta real en :17070; reiniciando limpio…")
+                    cleanupStaleBansos(launchPlan, bansosPath)
+                    val retryBgCmd = "$BANSOS_PATH_EXPORT; ('$bansosPath' start --bg >/tmp/bansosd.log 2>&1 </dev/null &) ; sleep 1; tail -n 12 /tmp/bansosd.log 2>/dev/null || true"
+                    val retryOut = AndroidLinuxEnv.executeInRootfs(launchPlan, retryBgCmd, timeoutSeconds = 12L).output
+                    if (retryOut.isNotBlank() && !retryOut.startsWith("(sin salida")) {
+                        retryOut.lines().forEach { appendDaemonLog(it) }
+                    }
+                    for (attempt in 0 until 28) {
+                        if (probeLocalDaemon().alive) {
+                            appendDaemonLog("[bansosd] daemon respondiendo tras reinicio limpio")
+                            return@withContext true
+                        }
+                        delay(500L)
+                    }
+                }
             }
             tailRootfsDaemonLog(launchPlan)
 
@@ -340,13 +382,12 @@ object PiBansosExtension {
                 val proc = pb.start()
                 managedDaemon.set(proc)
                 attachLogReader(proc)
-                for (attempt in 0 until 32) {
+                for (attempt in 0 until 28) {
                     delay(500L)
                     if (probeLocalDaemon().alive) {
                         appendDaemonLog("[bansosd] daemon respondiendo en $LOCAL_DAEMON_BASE (proceso gestionado)")
                         return@withContext true
                     }
-                    // No abortar inmediatamente si el CLI se auto-daemonizó con exit 0
                     if (!proc.isAlive && attempt >= 6) {
                         val exit = runCatching { proc.exitValue() }.getOrDefault(-1)
                         if (exit != 0) break
@@ -354,7 +395,11 @@ object PiBansosExtension {
                 }
             }
             tailRootfsDaemonLog(launchPlan)
-            probeLocalDaemon().alive
+            val finalProbe = probeLocalDaemon()
+            if (!finalProbe.alive) {
+                appendDaemonLog("[bansosd] fallo final: ${finalProbe.detail}")
+            }
+            finalProbe.alive
         }.getOrElse { e ->
             appendDaemonLog("[bansosd] excepción al iniciar daemon: ${e.message}")
             false
@@ -446,28 +491,41 @@ object PiBansosExtension {
         val t0 = System.currentTimeMillis()
         // 1) Probar /v1/models primero: valida vida y obtiene el catálogo en una sola llamada
         var modelsFromProbe: List<String>? = null
-        var alive = runCatching {
+        var lastErr: String? = null
+        var alive = try {
             val req = Request.Builder().url("$LOCAL_DAEMON_BASE/v1/models").get().build()
             localClient.newCall(req).execute().use { resp ->
                 if (resp.isSuccessful) {
                     modelsFromProbe = parseOpenAiModels(resp.body?.string().orEmpty())
                     true
                 } else {
+                    lastErr = "HTTP ${resp.code}"
                     resp.code in 200..499 && resp.code != 404
                 }
             }
-        }.getOrDefault(false)
+        } catch (e: Throwable) {
+            lastErr = "${e.javaClass.simpleName}: ${e.message ?: "error"}"
+            false
+        }
 
         // 2) Fallback a endpoints de salud alternativos si /v1/models no respondió 2xx
         if (!alive) {
             val healthPaths = listOf("/healthz", "/health", "/status", "/")
             for (path in healthPaths) {
-                val ok = runCatching {
+                val ok = try {
                     val req = Request.Builder().url("$LOCAL_DAEMON_BASE$path").get().build()
                     localClient.newCall(req).execute().use { resp ->
-                        resp.isSuccessful || resp.code in 200..399
+                        if (resp.isSuccessful || resp.code in 200..399) {
+                            true
+                        } else {
+                            lastErr = "$path -> HTTP ${resp.code}"
+                            false
+                        }
                     }
-                }.getOrDefault(false)
+                } catch (e: Throwable) {
+                    lastErr = "${e.javaClass.simpleName}: ${e.message ?: "error"}"
+                    false
+                }
                 if (ok) {
                     alive = true
                     break
@@ -477,7 +535,8 @@ object PiBansosExtension {
 
         val latency = System.currentTimeMillis() - t0
         if (!alive) {
-            return DaemonProbe(false, latency, emptyList(), "sin respuesta en $LOCAL_DAEMON_BASE")
+            val msg = if (!lastErr.isNullOrBlank()) "sin respuesta ($lastErr)" else "sin respuesta en $LOCAL_DAEMON_BASE"
+            return DaemonProbe(false, latency, emptyList(), msg)
         }
 
         val models = modelsFromProbe ?: runCatching {

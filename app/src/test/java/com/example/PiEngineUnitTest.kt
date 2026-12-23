@@ -387,4 +387,10 @@ class PiEngineUnitTest {
         assertTrue(actions.any { it.cmd == "/model" })
         assertTrue(actions.any { it.cmd == "/bansos refresh" })
     }
+
+    @Test
+    fun workspaceProjectSlug_sanitizesSafely() {
+        assertEquals("mi-app-kotlin", com.example.engine.WorkspaceProjectStore.sanitizeSlug("Mi App Kotlin!!"))
+        assertEquals("proyecto", com.example.engine.WorkspaceProjectStore.sanitizeSlug("   ///   "))
+    }
 }

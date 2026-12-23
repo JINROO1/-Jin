@@ -57,6 +57,7 @@ import com.example.engine.ToastMessage
 import com.example.engine.ToolKind
 import com.example.engine.Vt100TerminalBuffer
 import com.example.engine.WorkspaceImporter
+import com.example.engine.WorkspaceProjectStore
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -91,6 +92,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     private val skillsStore = PiSkillsStore(application)
     private val extensionStore = PiExtensionStore(application)
     private val checkpointStore = PiCheckpointStore(application)
+    private val projectStore = WorkspaceProjectStore(application)
     private val mcpClient = PiMcpClient(application, keyStore)
     private val agentClient = PiAgentClient()
 
@@ -137,7 +139,9 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         val savedExtensions = extensionStore.loadExtensions()
         PiSoundSynth.enabled = savedFx.sound
 
-        val diag = AndroidLinuxEnv.inspect(application, savedDistro)
+        val projects = projectStore.listProjects()
+        val activeProject = projectStore.getActiveProject()
+        val diag = AndroidLinuxEnv.inspect(application, savedDistro, activeProject.path)
         val effectiveBackend = if (savedBackend == LinuxBackend.CHROOT && !diag.hasRoot) LinuxBackend.PROOT else savedBackend
         val plan = PiNativeBridge.buildLaunchPlan(
             backend = effectiveBackend,
@@ -172,6 +176,8 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                 providerKeyReady = savedKeyReady,
                 activeSessionId = activeSessionId,
                 savedSessions = sessionStore.listSessions(),
+                workspaceProjects = projects,
+                activeProjectId = activeProject.id,
                 mcpServers = savedServers,
                 extensions = savedExtensions,
                 extStatusPills = savedExtensions.filter { it.enabled }.flatMap { it.ui.statusPills },
@@ -280,6 +286,101 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         PiSoundSynth.tick()
     }
 
+    private fun inspectCurrentEnv(distro: LinuxDistro = _state.value.distro): LinuxEnvDiagnostics =
+        AndroidLinuxEnv.inspect(getApplication(), distro, projectStore.getActiveProject().path)
+
+    fun setProjectsDialogOpen(open: Boolean) {
+        if (open) {
+            val projects = projectStore.listProjects()
+            val activeId = projectStore.getActiveProjectId()
+            _state.update {
+                it.copy(
+                    projectsDialogOpen = true,
+                    workspaceProjects = projects,
+                    activeProjectId = activeId
+                )
+            }
+            PiSoundSynth.tick()
+        } else {
+            _state.update { it.copy(projectsDialogOpen = false) }
+        }
+    }
+
+    private fun applyActiveProject(project: com.example.engine.WorkspaceProject, announce: Boolean) {
+        val projects = projectStore.listProjects()
+        val diag = AndroidLinuxEnv.inspect(getApplication(), _state.value.distro, project.path)
+        val (exts, _) = extensionStore.scanWorkspaceExtensions(diag.workspaceDir)
+        _state.update {
+            it.copy(
+                workspaceProjects = projects,
+                activeProjectId = project.id,
+                envDiagnostics = diag,
+                extensions = exts,
+                projectsDialogOpen = false
+            )
+        }
+        rebuildLaunchPlan(diag = diag)
+        syncExtensionUi(exts)
+        if (announce) {
+            PiSoundSynth.ok()
+            showToast("proyecto activo: ${project.name}", "⌂")
+            appendEntry(TermEntry.SysMsg(uid(), "⌂ workspace activo: ${project.name} (${project.fileCount} arch.)"))
+        }
+    }
+
+    fun selectWorkspaceProject(id: String) {
+        val picked = projectStore.selectProject(id)
+        applyActiveProject(picked, announce = true)
+    }
+
+    fun createWorkspaceProject(name: String, description: String = "") {
+        val res = projectStore.createProject(name, description)
+        res.onSuccess { created ->
+            applyActiveProject(created, announce = true)
+        }.onFailure { err ->
+            PiSoundSynth.err()
+            showToast(err.message ?: "no se pudo crear el proyecto", "✖", isError = true)
+        }
+    }
+
+    fun updateWorkspaceProject(id: String, name: String, description: String) {
+        val res = projectStore.updateProject(id, name, description)
+        res.onSuccess { updated ->
+            _state.update {
+                it.copy(
+                    workspaceProjects = projectStore.listProjects(),
+                    activeProjectId = projectStore.getActiveProjectId()
+                )
+            }
+            PiSoundSynth.ok()
+            showToast("proyecto actualizado: ${updated.name}", "✔")
+        }.onFailure { err ->
+            PiSoundSynth.err()
+            showToast(err.message ?: "error actualizando proyecto", "✖", isError = true)
+        }
+    }
+
+    fun deleteWorkspaceProject(id: String) {
+        val res = projectStore.deleteProject(id)
+        res.onSuccess { remaining ->
+            val active = projectStore.getActiveProject()
+            val diag = AndroidLinuxEnv.inspect(getApplication(), _state.value.distro, active.path)
+            _state.update {
+                it.copy(
+                    workspaceProjects = remaining,
+                    activeProjectId = active.id,
+                    envDiagnostics = diag
+                )
+            }
+            rebuildLaunchPlan(diag = diag)
+            PiSoundSynth.ok()
+            showToast("proyecto eliminado", "⌫")
+        }.onFailure { err ->
+            PiSoundSynth.err()
+            showToast(err.message ?: "no se pudo eliminar", "✖", isError = true)
+        }
+    }
+
     fun setPaletteOpen(open: Boolean) {
         _state.update { it.copy(paletteOpen = open) }
         if (open) PiSoundSynth.tick()
@@ -350,7 +451,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         val newId = sessionStore.newSessionId()
         prefs.saveActiveSessionId(newId)
         conversationHistory.clear()
-        val diag = _state.value.envDiagnostics ?: AndroidLinuxEnv.inspect(getApplication(), _state.value.distro)
+        val diag = _state.value.envDiagnostics ?: inspectCurrentEnv(_state.value.distro)
         _state.update {
             it.copy(
                 activeSessionId = newId,
@@ -377,7 +478,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         prefs.saveActiveSessionId(sessionId)
         conversationHistory.clear()
         conversationHistory.addAll(loaded.messages)
-        val diag = _state.value.envDiagnostics ?: AndroidLinuxEnv.inspect(getApplication(), _state.value.distro)
+        val diag = _state.value.envDiagnostics ?: inspectCurrentEnv(_state.value.distro)
         _state.update {
             it.copy(
                 activeSessionId = sessionId,
@@ -716,7 +817,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     fun installPiBansosExtension() {
         if (_state.value.bansosInstallBusy) return
         val distro = _state.value.distro
-        val diag = AndroidLinuxEnv.inspect(getApplication(), distro)
+        val diag = inspectCurrentEnv(distro)
         rebuildLaunchPlan(distro = distro, diag = diag)
 
         if (!diag.rootfsInstalled) {
@@ -784,7 +885,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 )
                 val duration = System.currentTimeMillis() - startMs
-                val updatedDiag = AndroidLinuxEnv.inspect(getApplication(), distro)
+                val updatedDiag = inspectCurrentEnv(distro)
                 rebuildLaunchPlan(distro = distro, diag = updatedDiag)
 
                 if (res.isSuccess) {
@@ -831,7 +932,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleExtension(id: String, enabled: Boolean) {
         if (id == PiBansosExtension.EXTENSION_ID && enabled) {
-            val diag = AndroidLinuxEnv.inspect(getApplication(), _state.value.distro)
+            val diag = inspectCurrentEnv(_state.value.distro)
             if (!diag.rootfsInstalled) {
                 PiSoundSynth.err()
                 showToast("pi-bansos requiere rootfs Linux instalado", "🔒", isWarning = true)
@@ -973,7 +1074,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun reloadExtensionsAndContext() {
-        val diag = AndroidLinuxEnv.inspect(getApplication(), _state.value.distro)
+        val diag = inspectCurrentEnv(_state.value.distro)
         rebuildLaunchPlan(diag = diag)
         val (exts, wsCount) = extensionStore.scanWorkspaceExtensions(diag.workspaceDir)
         val skills = skillsStore.loadSkills()
@@ -1091,7 +1192,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startBansosDaemonForPicker() {
         if (!isBansosExtensionEnabled()) return
-        val diag = _state.value.envDiagnostics ?: AndroidLinuxEnv.inspect(getApplication(), _state.value.distro)
+        val diag = _state.value.envDiagnostics ?: inspectCurrentEnv(_state.value.distro)
         val plan = _state.value.launchPlan
         if (!diag.rootfsInstalled || plan == null) {
             showToast("instala primero Linux en «entorno»", "⚠", isWarning = true)
@@ -1128,7 +1229,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                 _state.update { it.copy(bansosPickerBusy = true) }
                 var probe = PiBansosExtension.probeLocalDaemonSnapshot()
                 if (!probe.alive) {
-                    val diag = _state.value.envDiagnostics ?: AndroidLinuxEnv.inspect(getApplication(), _state.value.distro)
+                    val diag = _state.value.envDiagnostics ?: inspectCurrentEnv(_state.value.distro)
                     val plan = _state.value.launchPlan
                     if (diag.rootfsInstalled && plan != null) {
                         val started = PiBansosExtension.startManagedDaemon(plan)
@@ -1370,7 +1471,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectDistro(distro: LinuxDistro) {
         prefs.saveDistro(distro)
-        val diag = AndroidLinuxEnv.inspect(getApplication(), distro)
+        val diag = inspectCurrentEnv(distro)
         rebuildLaunchPlan(distro = distro, diag = diag)
         PiSoundSynth.tick()
         showToast("distro seleccionada: ${distro.label}", "◉")
@@ -1399,7 +1500,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshDiagnostics() {
-        val diag = AndroidLinuxEnv.inspect(getApplication(), _state.value.distro)
+        val diag = inspectCurrentEnv(_state.value.distro)
         rebuildLaunchPlan(diag = diag)
         PiSoundSynth.ok()
         showToast("diagnóstico actualizado", "↺")
@@ -1408,7 +1509,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     private fun rebuildLaunchPlan(
         backend: LinuxBackend = _state.value.backend,
         distro: LinuxDistro = _state.value.distro,
-        diag: LinuxEnvDiagnostics = _state.value.envDiagnostics ?: AndroidLinuxEnv.inspect(getApplication(), distro),
+        diag: LinuxEnvDiagnostics = _state.value.envDiagnostics ?: inspectCurrentEnv(distro),
         binds: List<String> = _state.value.binds,
         link2Symlink: Boolean = _state.value.link2Symlink,
         killOnExit: Boolean = _state.value.killOnExit
@@ -1456,7 +1557,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
 
     fun installDistroRootfs(distro: LinuxDistro = _state.value.distro) {
         if (_state.value.rootfsBusy) return
-        val diag = _state.value.envDiagnostics ?: AndroidLinuxEnv.inspect(getApplication(), distro)
+        val diag = _state.value.envDiagnostics ?: inspectCurrentEnv(distro)
         val targetDir = File(getApplication<Application>().filesDir, "rootfs/${distro.key}")
         prefs.saveDistro(distro)
         _state.update { it.copy(distro = distro, rootfsBusy = true, rootfsStatus = "iniciando ${distro.label}…") }
@@ -1465,7 +1566,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             val res = RootfsInstaller.installDistroFromOfficialCdn(getApplication(), distro, diag.primaryAbi, targetDir) { msg ->
                 _state.update { it.copy(rootfsStatus = msg) }
             }
-            val nextDiag = AndroidLinuxEnv.inspect(getApplication(), distro)
+            val nextDiag = inspectCurrentEnv(distro)
             rebuildLaunchPlan(distro = distro, diag = nextDiag)
             _state.update { it.copy(rootfsBusy = false, rootfsStatus = res.message) }
             syncBgServiceIdle()
@@ -1491,7 +1592,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             val res = RootfsInstaller.installFromUri(getApplication(), uri, displayName, targetDir) { msg ->
                 _state.update { it.copy(rootfsStatus = msg) }
             }
-            val nextDiag = AndroidLinuxEnv.inspect(getApplication(), targetDistro)
+            val nextDiag = inspectCurrentEnv(targetDistro)
             rebuildLaunchPlan(distro = targetDistro, diag = nextDiag)
             _state.update { it.copy(rootfsBusy = false, rootfsStatus = res.message) }
             syncBgServiceIdle()
@@ -1512,7 +1613,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             PiBansosExtension.stopManagedDaemon()
             val ok = withContext(Dispatchers.IO) { RootfsInstaller.deleteRootfs(targetDir) }
-            val nextDiag = AndroidLinuxEnv.inspect(getApplication(), distro)
+            val nextDiag = inspectCurrentEnv(distro)
             rebuildLaunchPlan(distro = distro, diag = nextDiag)
             if (ok && !nextDiag.rootfsInstalled && _state.value.extensions.any { it.id == PiBansosExtension.EXTENSION_ID }) {
                 val nextExts = extensionStore.deleteExtension(PiBansosExtension.EXTENSION_ID)
@@ -1545,7 +1646,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val distro = _state.value.distro
-        val diag = _state.value.envDiagnostics ?: AndroidLinuxEnv.inspect(getApplication(), distro)
+        val diag = _state.value.envDiagnostics ?: inspectCurrentEnv(distro)
         if (!diag.rootfsInstalled) {
             showToast("instala primero un rootfs Linux", "⚠", isWarning = true)
             return
@@ -1619,7 +1720,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                 runCatching { scriptFile.delete() }
                 val duration = System.currentTimeMillis() - startMs
                 val ok = res.exitCode == 0
-                val nextDiag = AndroidLinuxEnv.inspect(getApplication(), distro)
+                val nextDiag = inspectCurrentEnv(distro)
                 rebuildLaunchPlan(diag = nextDiag)
 
                 _state.update {
@@ -1966,6 +2067,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             }
             "/new" -> createNewSession()
             "/resume", "/sessions" -> setSessionsDialogOpen(true)
+            "/projects", "/project" -> setProjectsDialogOpen(true)
             "/name" -> {
                 if (arg.isBlank()) {
                     val cur = _state.value.savedSessions.firstOrNull { it.id == _state.value.activeSessionId }?.title ?: "sin título"
@@ -2132,7 +2234,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                 else -> appendEntry(TermEntry.SysMsg(uid(), "uso: /backend proot | /backend chroot"))
             }
             "/env" -> {
-                val diag = AndroidLinuxEnv.inspect(getApplication(), _state.value.distro)
+                val diag = inspectCurrentEnv(_state.value.distro)
                 rebuildLaunchPlan(diag = diag)
                 val spec = PiPricing.specFor(_state.value.providerConfig.provider, _state.value.activeModel)
                 val body = buildString {
@@ -2268,7 +2370,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             PiSoundSynth.err()
             return
         }
-        val diag = _state.value.envDiagnostics ?: withContext(Dispatchers.IO) { AndroidLinuxEnv.inspect(getApplication(), _state.value.distro) }
+        val diag = _state.value.envDiagnostics ?: withContext(Dispatchers.IO) { inspectCurrentEnv(_state.value.distro) }
 
         val thinkId = uid()
         val needsBansosDaemon = isBansosExtensionEnabled() && (
@@ -2534,6 +2636,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         return listOf(
             PaletteAction("open_provider", "⚙", "Configurar proveedor / API key", "byok") { setProviderDialogOpen(true) },
             PaletteAction("open_sessions", "◫", "Sesiones & importar carpeta", "multi") { setSessionsDialogOpen(true) },
+            PaletteAction("open_projects", "⌂", "Proyectos del workspace", _state.value.activeProjectName) { setProjectsDialogOpen(true) },
             PaletteAction("open_mcp", "⚡", "Servidores MCP", "/mcp") { setMcpDialogOpen(true, initialTab = 0) },
             PaletteAction("open_ext", "⚡", "Extensiones Pi", "/extensions") { setMcpDialogOpen(true, initialTab = 1) },
             PaletteAction(

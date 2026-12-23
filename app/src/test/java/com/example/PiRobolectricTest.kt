@@ -568,4 +568,40 @@ class PiRobolectricTest {
             extStore.deleteExtension(PiBansosExtension.EXTENSION_ID)
         }
     }
+
+    @Test
+    fun workspaceProjectStore_crudAndViewModelIntegration() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val store = com.example.engine.WorkspaceProjectStore(app)
+
+        // Bloquear traversal en nombres de proyecto
+        assertTrue(store.createProject("../escape").isFailure)
+        assertTrue(store.createProject("a/b").isFailure)
+
+        // Crear, editar y seleccionar proyecto
+        val created = store.createProject("Mi App", "API Kotlin").getOrThrow()
+        assertTrue(File(created.path).isDirectory)
+        assertEquals(created.id, store.getActiveProjectId())
+
+        val updated = store.updateProject(created.id, "Mi App v2", "Actualizado").getOrThrow()
+        assertEquals("Mi App v2", updated.name)
+        assertEquals("Actualizado", updated.description)
+
+        val vm = PiViewModel(app)
+        assertEquals(created.id, vm.state.value.activeProjectId)
+        assertEquals(created.path, vm.state.value.envDiagnostics?.workspaceDir)
+
+        vm.setProjectsDialogOpen(true)
+        assertTrue(vm.state.value.projectsDialogOpen)
+        vm.setProjectsDialogOpen(false)
+        assertFalse(vm.state.value.projectsDialogOpen)
+
+        // No permite borrar el proyecto principal
+        assertTrue(store.deleteProject(com.example.engine.WorkspaceProjectStore.DEFAULT_PROJECT_ID).isFailure)
+
+        // Eliminar proyecto activo debe volver a default y borrar su carpeta
+        vm.deleteWorkspaceProject(created.id)
+        assertFalse(File(created.path).exists())
+        assertEquals(com.example.engine.WorkspaceProjectStore.DEFAULT_PROJECT_ID, vm.state.value.activeProjectId)
+    }
 }

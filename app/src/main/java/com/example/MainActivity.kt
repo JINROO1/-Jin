@@ -79,6 +79,7 @@ import com.example.ui.components.CommandPaletteOverlay
 import com.example.ui.components.DesignConsolePanel
 import com.example.ui.components.McpAndSkillsDialog
 import com.example.ui.components.ModelPickerDialog
+import com.example.ui.components.ProjectsDialog
 import com.example.ui.components.ProviderSettingsDialog
 import com.example.ui.components.SessionsDialog
 import com.example.ui.components.ToastHostOverlay
@@ -303,6 +304,7 @@ private fun PiTerminalAppShell(
                                 onOpenPalette = { vm.setPaletteOpen(true) },
                                 onOpenConsole = { vm.setConsoleSheetOpen(true) },
                                 onOpenSessions = { vm.setSessionsDialogOpen(true) },
+                                onOpenProjects = { vm.setProjectsDialogOpen(true) },
                                 onOpenMcp = { vm.setMcpDialogOpen(true) },
                                 onPickImage = {
                                     imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
@@ -479,6 +481,23 @@ private fun PiTerminalAppShell(
                 onToggleSkill = vm::toggleSkill,
                 onDeleteSkill = vm::deleteSkill,
                 onDismiss = { vm.setMcpDialogOpen(false) }
+            )
+        }
+
+        // Gestor de proyectos del Workspace
+        if (state.projectsDialogOpen) {
+            ProjectsDialog(
+                activeProjectId = state.activeProjectId,
+                projects = state.workspaceProjects,
+                onSelectProject = vm::selectWorkspaceProject,
+                onCreateProject = vm::createWorkspaceProject,
+                onUpdateProject = vm::updateWorkspaceProject,
+                onDeleteProject = vm::deleteWorkspaceProject,
+                onImportFolder = {
+                    vm.setProjectsDialogOpen(false)
+                    folderPicker.launch(null)
+                },
+                onDismiss = { vm.setProjectsDialogOpen(false) }
             )
         }
 

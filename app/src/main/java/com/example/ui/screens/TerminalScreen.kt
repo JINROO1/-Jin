@@ -114,6 +114,7 @@ fun TerminalScreen(
     onOpenPalette: () -> Unit,
     onOpenConsole: () -> Unit,
     onOpenSessions: () -> Unit,
+    onOpenProjects: () -> Unit = {},
     onOpenMcp: () -> Unit,
     onPickImage: () -> Unit,
     onPickDocument: () -> Unit,
@@ -141,8 +142,12 @@ fun TerminalScreen(
 
     val isNearBottom by remember {
         derivedStateOf {
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            lastVisible >= (state.entries.size - 2).coerceAtLeast(0)
+            !listState.canScrollForward
+        }
+    }
+    val canScrollToBottom by remember {
+        derivedStateOf {
+            listState.canScrollForward && state.entries.isNotEmpty()
         }
     }
 
@@ -343,29 +348,41 @@ fun TerminalScreen(
                     }
 
                     androidx.compose.animation.AnimatedVisibility(
-                        visible = !isNearBottom && state.entries.size > 3,
+                        visible = canScrollToBottom,
                         modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(bottom = 8.dp)
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 10.dp, bottom = 10.dp)
                     ) {
                         Box(
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
+                                .shadow(
+                                    elevation = 8.dp,
+                                    shape = RoundedCornerShape(99.dp),
+                                    ambientColor = palette.pri,
+                                    spotColor = palette.pri
+                                )
                                 .clip(RoundedCornerShape(99.dp))
-                                .background(palette.pri)
+                                .background(palette.surface.copy(alpha = 0.96f))
+                                .border(1.5.dp, palette.pri, RoundedCornerShape(99.dp))
                                 .clickable {
                                     scope.launch {
-                                        listState.animateScrollToItem((state.entries.size - 1).coerceAtLeast(0))
+                                        val last = (state.entries.size - 1).coerceAtLeast(0)
+                                        listState.animateScrollToItem(last)
                                     }
                                 }
-                                .padding(horizontal = 14.dp, vertical = 6.dp)
+                                .testTag("btn_scroll_to_bottom")
+                                .padding(horizontal = 13.dp, vertical = 9.dp),
+                            contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = "↓ mensajes nuevos",
+                                text = "↓ último",
                                 fontFamily = JetBrainsMonoFamily,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = palette.bg0
+                                color = palette.priBright,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }
@@ -407,10 +424,36 @@ fun TerminalScreen(
                                 }
                             }
                         }
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clickable(onClick = onOpenProjects)
+                                .testTag("quick_projects_chip"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(99.dp))
+                                    .background(palette.accents.cyan.copy(alpha = 0.14f))
+                                    .border(1.dp, palette.accents.cyan.copy(alpha = 0.55f), RoundedCornerShape(99.dp))
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                            ) {
+                                Text(
+                                    text = "⌂ ${state.activeProjectName}",
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.accents.cyan,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
                         val quickPrompts = listOf(
                             "/help",
                             "/model",
                             "/thinking",
+                            "/projects",
                             "/extensions",
                             "/tree",
                             "/mcp",
@@ -684,6 +727,26 @@ fun TerminalScreen(
                             fontWeight = FontWeight.Bold,
                             fontSize = 10.5.sp,
                             color = modeColor
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(palette.accents.cyan.copy(alpha = 0.10f))
+                            .border(1.dp, palette.accents.cyan.copy(alpha = 0.40f), RoundedCornerShape(6.dp))
+                            .clickable(onClick = onOpenProjects)
+                            .testTag("status_project_pill")
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "⌂ ${state.activeProjectName} ▾",
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 10.5.sp,
+                            color = palette.accents.cyan,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                     Box(

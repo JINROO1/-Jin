@@ -345,6 +345,9 @@ data class PiUiState(
     val modelPickerOpen: Boolean = false,
     val bansosDaemonAlive: Boolean = false,
     val bansosPickerBusy: Boolean = false,
+    val workspaceProjects: List<WorkspaceProject> = emptyList(),
+    val activeProjectId: String = WorkspaceProjectStore.DEFAULT_PROJECT_ID,
+    val projectsDialogOpen: Boolean = false,
     val skills: List<PiSkillItem> = emptyList(),
     val attachments: List<PiAttachment> = emptyList(),
     val paletteOpen: Boolean = false,
@@ -354,6 +357,8 @@ data class PiUiState(
     val alwaysAllowedCommands: Set<String> = emptySet(),
     val unreadMessages: Boolean = false
 ) {
+    val activeProjectName: String
+        get() = workspaceProjects.firstOrNull { it.id == activeProjectId }?.name ?: "workspace"
     val activeModel: String
         get() {
             val pool = extProviderModels.ifEmpty { PI_MODELS }
@@ -373,6 +378,7 @@ val PI_COMMANDS = listOf(
     SlashCommand("/new", "crea una nueva sesión vacía"),
     SlashCommand("/resume", "abre y reanuda una sesión guardada"),
     SlashCommand("/sessions", "gestiona sesiones, exportar e importar carpeta SAF"),
+    SlashCommand("/projects", "selecciona, crea, edita o elimina proyectos del workspace"),
     SlashCommand("/name", "renombra la sesión actual", true),
     SlashCommand("/model", "cambia o lista el modelo activo", true),
     SlashCommand("/thinking", "ajusta nivel de razonamiento (off · low · medium · high)", true),

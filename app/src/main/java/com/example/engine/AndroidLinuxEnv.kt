@@ -21,9 +21,17 @@ object AndroidLinuxEnv {
         "/data/local/bin/su"
     )
 
-    fun inspect(context: Context, distro: LinuxDistro): LinuxEnvDiagnostics {
+    fun inspect(
+        context: Context,
+        distro: LinuxDistro,
+        workspaceDirOverride: String? = null
+    ): LinuxEnvDiagnostics {
         val nativeLibDir = context.applicationInfo.nativeLibraryDir ?: "/data/app/lib/arm64"
-        val workspaceDir = File(context.filesDir, "workspace").apply { mkdirs() }
+        val workspaceDir = workspaceDirOverride
+            ?.takeIf { it.isNotBlank() }
+            ?.let { File(it) }
+            ?.apply { mkdirs() }
+            ?: File(context.filesDir, "workspace").apply { mkdirs() }
         val rootfsDir = File(context.filesDir, "rootfs/${distro.key}")
         val tmpDir = File(context.cacheDir, "proot_tmp").apply { mkdirs() }
 
