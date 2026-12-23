@@ -115,8 +115,23 @@ class PiEngineUnitTest {
 
     @Test
     fun rootfsBootstrapCommands_matchDistro() {
-        assertTrue(RootfsInstaller.bootstrapPackagesCommand(LinuxDistro.ALPINE_321).contains("apk add"))
-        assertTrue(RootfsInstaller.bootstrapPackagesCommand(LinuxDistro.DEBIAN_BOOKWORM).contains("apt-get install"))
+        val alpine = RootfsInstaller.bootstrapPackagesCommand(LinuxDistro.ALPINE_321)
+        assertTrue(alpine.contains("apk add"))
+        assertTrue(alpine.contains("/lib/apk/db/lock"))
+
+        val ubuntu = RootfsInstaller.bootstrapPackagesCommand(LinuxDistro.DEBIAN_BOOKWORM)
+        assertTrue(ubuntu.contains("APT::Sandbox::User"))
+        assertTrue(ubuntu.contains("lock-frontend"))
+        assertTrue(ubuntu.contains("apt-get"))
+
+        val debian = RootfsInstaller.bootstrapPackagesCommand(LinuxDistro.DEBIAN_12)
+        assertTrue(debian.contains("APT::Sandbox::User"))
+        assertTrue(debian.contains("lock-frontend"))
+        assertTrue(debian.contains("apt-get"))
+
+        val (arch, url) = RootfsInstaller.debianBookwormUrlForAbi("arm64-v8a")
+        assertEquals("aarch64", arch)
+        assertTrue(url.endsWith("debian-aarch64-pd-v4.5.0.tar.xz"))
     }
 
     @Test
@@ -272,20 +287,26 @@ class PiEngineUnitTest {
     @Test
     fun bansosDependencyCommand_targetsAlpineAndUbuntuWithNode22AndBansosRouter() {
         val alpineCmd = com.example.engine.PiBansosExtension.dependencyInstallCommand(com.example.engine.LinuxDistro.ALPINE_321)
+        assertTrue(alpineCmd.contains("/lib/apk/db/lock"))
         assertTrue(alpineCmd.contains("apk add"))
         assertTrue(alpineCmd.contains("nodejs"))
         assertTrue(alpineCmd.contains("npm install -g"))
         assertTrue(alpineCmd.contains("bansos-router"))
         assertTrue(alpineCmd.contains("NODE_MAJ"))
 
-        val ubuntuCmd = com.example.engine.PiBansosExtension.dependencyInstallCommand(com.example.engine.LinuxDistro.DEBIAN_BOOKWORM)
-        assertTrue(ubuntuCmd.contains("APT::Sandbox::User"))
-        assertTrue(ubuntuCmd.contains("lock-frontend"))
-        assertTrue(ubuntuCmd.contains("dpkg --configure -a"))
-        assertTrue(ubuntuCmd.contains("apt-get"))
-        assertTrue(ubuntuCmd.contains("setup_22.x"))
-        assertTrue(ubuntuCmd.contains("nodejs.org/dist"))
-        assertTrue(ubuntuCmd.contains("npm install -g"))
-        assertTrue(ubuntuCmd.contains("bansos-router"))
+        listOf(
+            com.example.engine.LinuxDistro.DEBIAN_BOOKWORM,
+            com.example.engine.LinuxDistro.DEBIAN_12
+        ).forEach { d ->
+            val cmd = com.example.engine.PiBansosExtension.dependencyInstallCommand(d)
+            assertTrue(cmd.contains("APT::Sandbox::User"))
+            assertTrue(cmd.contains("lock-frontend"))
+            assertTrue(cmd.contains("dpkg --configure -a"))
+            assertTrue(cmd.contains("apt-get"))
+            assertTrue(cmd.contains("setup_22.x"))
+            assertTrue(cmd.contains("nodejs.org/dist"))
+            assertTrue(cmd.contains("npm install -g"))
+            assertTrue(cmd.contains("bansos-router"))
+        }
     }
 }

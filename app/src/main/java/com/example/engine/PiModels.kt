@@ -52,6 +52,13 @@ enum class LinuxDistro(
         archiveHint = "ubuntu-base-24.04.5-base-arm64.tar.gz",
         sizeEstimate = "~30 MB"
     ),
+    DEBIAN_12(
+        key = "debian",
+        label = "Debian 12 Bookworm (ARM64/x86_64)",
+        shell = "/bin/bash",
+        archiveHint = "debian-aarch64-pd-v4.5.0.tar.xz",
+        sizeEstimate = "~42 MB"
+    ),
     ALPINE_321(
         key = "alpine",
         label = "Alpine Linux 3.21 (ARM64/x86_64)",

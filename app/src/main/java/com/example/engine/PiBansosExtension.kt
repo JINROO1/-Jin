@@ -128,8 +128,25 @@ object PiBansosExtension {
     fun dependencyInstallCommand(distro: LinuxDistro): String = when (distro) {
         LinuxDistro.ALPINE_321 -> """
             set -e
+            echo "[1/4] Preparando apk en PRoot y limpiando bloqueos previos..."
+            for p in /proc/[0-9]*/comm; do
+              [ -r "${'$'}p" ] || continue
+              cname=${'$'}(cat "${'$'}p" 2>/dev/null || true)
+              case "${'$'}cname" in
+                apk)
+                  pid=${'$'}{p#/proc/}; pid=${'$'}{pid%/comm}
+                  echo "[apk] deteniendo proceso huérfano apk (${'$'}pid)..."
+                  kill -TERM "${'$'}pid" 2>/dev/null || true
+                  sleep 1
+                  kill -KILL "${'$'}pid" 2>/dev/null || true
+                  ;;
+              esac
+            done
+            rm -f /lib/apk/db/lock /var/cache/apk/*.lock 2>/dev/null || true
             echo "[1/4] Instalando Node.js, npm, curl, ca-certificates y git (Alpine)..."
-            apk update && apk add --no-cache nodejs npm curl ca-certificates git bash
+            apk update
+            apk fix 2>/dev/null || true
+            apk add --no-cache nodejs npm curl ca-certificates git bash
             NODE_MAJ=${'$'}(node -p "parseInt(process.versions.node.split('.')[0], 10)" 2>/dev/null || echo 0)
             echo "[node] ${'$'}(node -v 2>/dev/null || echo no-node)"
             if [ "${'$'}NODE_MAJ" -lt 22 ]; then
@@ -143,10 +160,10 @@ object PiBansosExtension {
             bansos --version 2>/dev/null || bansos --help >/dev/null 2>&1 || true
             echo "[4/4] Dependencias listas en ${'$'}(command -v bansos)"
         """.trimIndent()
-        LinuxDistro.DEBIAN_BOOKWORM -> """
+        LinuxDistro.DEBIAN_BOOKWORM, LinuxDistro.DEBIAN_12 -> """
             set -e
             export DEBIAN_FRONTEND=noninteractive
-            echo "[1/4] Preparando APT en PRoot y limpiando bloqueos previos..."
+            echo "[1/4] Preparando APT en PRoot y limpiando bloqueos previos (${distro.key})..."
             mkdir -p /etc/apt/apt.conf.d /var/lib/apt/lists/partial /var/cache/apt/archives/partial /tmp
             printf 'APT::Sandbox::User "root";\nDPkg::Lock::Timeout "60";\nAcquire::Retries "3";\n' > /etc/apt/apt.conf.d/99pi-proot
             for p in /proc/[0-9]*/comm; do
@@ -164,7 +181,7 @@ object PiBansosExtension {
             done
             rm -f /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock
             dpkg --configure -a --force-confdef --force-confold 2>/dev/null || true
-            echo "[1/4] Instalando curl, ca-certificates, gnupg, git y xz (Ubuntu/Debian)..."
+            echo "[1/4] Instalando curl, ca-certificates, gnupg, git y xz (${distro.key})..."
             apt-get -o APT::Sandbox::User=root -o DPkg::Lock::Timeout=60 update
             apt-get -o APT::Sandbox::User=root -o DPkg::Lock::Timeout=60 install -y --no-install-recommends curl ca-certificates gnupg git bash xz-utils
             NEED_NODE22=1

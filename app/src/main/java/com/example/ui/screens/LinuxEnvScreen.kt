@@ -301,6 +301,14 @@ fun LinuxEnvScreen(
                         onClick = { if (!state.rootfsBusy) onInstallDistro(LinuxDistro.DEBIAN_BOOKWORM) }
                     )
                     PiActionChip(
+                        label = if (state.rootfsBusy) "instalando…" else "↓ Debian 12",
+                        fg = palette.accents.violet,
+                        bg = palette.accents.violet.copy(alpha = 0.12f),
+                        border = palette.accents.violet.copy(alpha = 0.55f),
+                        tag = "env_install_debian",
+                        onClick = { if (!state.rootfsBusy) onInstallDistro(LinuxDistro.DEBIAN_12) }
+                    )
+                    PiActionChip(
                         label = "◫ importar .gz/.zst/.xz",
                         fg = palette.accents.cyan,
                         bg = Color.Transparent,

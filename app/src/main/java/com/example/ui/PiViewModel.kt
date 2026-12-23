@@ -686,7 +686,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
 
         if (!diag.rootfsInstalled) {
             PiSoundSynth.err()
-            val msg = "pi-bansos requiere una distribución Linux instalada (${distro.label}). Ve a «entorno» e instala Alpine o Ubuntu primero."
+            val msg = "pi-bansos requiere una distribución Linux instalada (${distro.label}). Ve a «entorno» e instala Alpine, Ubuntu o Debian primero."
             appendEntry(TermEntry.SysMsg(uid(), msg, isError = true))
             showToast("instala primero Linux en «entorno»", "🔒", isWarning = true)
             _state.update { it.copy(mcpDialogOpen = false, paletteOpen = false) }
@@ -1927,7 +1927,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     ) {
         val diag = _state.value.envDiagnostics ?: return
         if (inRootfs && !diag.rootfsInstalled) {
-            appendEntry(TermEntry.SysMsg(uid(), "rootfs no instalado todavía — ve a «entorno» e instala Alpine o Ubuntu", isError = true))
+            appendEntry(TermEntry.SysMsg(uid(), "rootfs no instalado todavía — ve a «entorno» e instala Alpine, Ubuntu o Debian", isError = true))
             return
         }
         val verdict = awaitPermission(command, isRealShell = true)

@@ -47,7 +47,7 @@ object AndroidLinuxEnv {
             rustSoLoaded = PiNativeBridge.isNativeLoaded,
             prootBinaryPresent = File(nativeLibDir, "libproot.so").exists(),
             loaderBinaryPresent = File(nativeLibDir, "libproot_loader.so").exists(),
-            rootfsInstalled = File(rootfsDir, "bin/sh").exists()
+            rootfsInstalled = File(rootfsDir, "bin/sh").exists() || File(rootfsDir, "usr/bin/sh").exists()
         )
     }
 

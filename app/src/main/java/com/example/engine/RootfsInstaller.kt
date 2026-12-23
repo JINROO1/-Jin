@@ -53,6 +53,17 @@ object RootfsInstaller {
         return arch to "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/$fileName"
     }
 
+    fun debianBookwormUrlForAbi(primaryAbi: String): Pair<String, String> {
+        val arch = when {
+            primaryAbi.contains("arm64") || primaryAbi.contains("aarch64") -> "aarch64"
+            primaryAbi.contains("x86_64") -> "x86_64"
+            primaryAbi.contains("armeabi") || primaryAbi.contains("arm") -> "arm"
+            else -> "aarch64"
+        }
+        val fileName = "debian-$arch-pd-v4.5.0.tar.xz"
+        return arch to "https://github.com/termux/proot-distro/releases/download/v4.5.0/$fileName"
+    }
+
     suspend fun installDistroFromOfficialCdn(
         context: Context,
         distro: LinuxDistro,
@@ -63,6 +74,7 @@ object RootfsInstaller {
         val (label, pair) = when (distro) {
             LinuxDistro.ALPINE_321 -> "Alpine 3.21" to alpineMiniRootfsUrlForAbi(primaryAbi)
             LinuxDistro.DEBIAN_BOOKWORM -> "Ubuntu Base 24.04" to ubuntuBaseUrlForAbi(primaryAbi)
+            LinuxDistro.DEBIAN_12 -> "Debian 12" to debianBookwormUrlForAbi(primaryAbi)
         }
         return installFromUrl(context, label, pair.first, pair.second, targetDir, onProgress)
     }
@@ -86,7 +98,7 @@ object RootfsInstaller {
         onProgress: (String) -> Unit
     ): InstallResult = withContext(Dispatchers.IO) {
         onProgress("conectando ($label · $arch)…")
-        val tempFile = File(context.cacheDir, "rootfs_${arch}.tar.gz")
+        val tempFile = File(context.cacheDir, "rootfs_${arch}.pkg")
         try {
             val conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 15_000
@@ -120,8 +132,9 @@ object RootfsInstaller {
             }
             conn.disconnect()
             onProgress("extrayendo $label en ${targetDir.name}…")
-            tempFile.inputStream().use { fis ->
-                extractTarStream(fis, compression = Compression.GZIP, targetDir = targetDir, onProgress = onProgress)
+            BufferedInputStream(tempFile.inputStream(), 32 * 1024).use { bis ->
+                val compression = detectCompression(bis, url)
+                extractTarStream(bis, compression = compression, targetDir = targetDir, onProgress = onProgress)
             }
         } catch (e: Exception) {
             InstallResult(ok = false, message = "error instalando $label: ${e.message}")
@@ -145,16 +158,29 @@ object RootfsInstaller {
     }
 
     fun bootstrapPackagesCommand(distro: LinuxDistro): String = when (distro) {
-        LinuxDistro.ALPINE_321 ->
-            "apk update && apk add --no-cache git curl bash python3 py3-pip nodejs npm build-base"
-        LinuxDistro.DEBIAN_BOOKWORM -> """
+        LinuxDistro.ALPINE_321 -> """
+            for p in /proc/[0-9]*/comm; do [ -r "${'$'}p" ] || continue; case "${'$'}(cat "${'$'}p" 2>/dev/null || true)" in apk) pid=${'$'}{p#/proc/}; kill -KILL "${'$'}{pid%/comm}" 2>/dev/null || true ;; esac; done
+            rm -f /lib/apk/db/lock /var/cache/apk/*.lock 2>/dev/null || true
+            apk update && (apk fix 2>/dev/null || true) && apk add --no-cache git curl bash python3 py3-pip nodejs npm build-base
+        """.trimIndent()
+        LinuxDistro.DEBIAN_BOOKWORM, LinuxDistro.DEBIAN_12 -> """
             mkdir -p /etc/apt/apt.conf.d /var/lib/apt/lists/partial /var/cache/apt/archives/partial /tmp
             printf 'APT::Sandbox::User "root";\nDPkg::Lock::Timeout "60";\nAcquire::Retries "3";\n' > /etc/apt/apt.conf.d/99pi-proot
             for p in /proc/[0-9]*/comm; do [ -r "${'$'}p" ] || continue; case "${'$'}(cat "${'$'}p" 2>/dev/null || true)" in apt-get|apt|dpkg|dpkg-deb) pid=${'$'}{p#/proc/}; kill -KILL "${'$'}{pid%/comm}" 2>/dev/null || true ;; esac; done
             rm -f /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock
             dpkg --configure -a --force-confdef --force-confold 2>/dev/null || true
-            export DEBIAN_FRONTEND=noninteractive && apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates python3 python3-pip nodejs npm build-essential
+            export DEBIAN_FRONTEND=noninteractive && apt-get -o APT::Sandbox::User=root -o DPkg::Lock::Timeout=60 update && apt-get -o APT::Sandbox::User=root -o DPkg::Lock::Timeout=60 install -y --no-install-recommends git curl ca-certificates python3 python3-pip nodejs npm build-essential
         """.trimIndent()
+    }
+
+    private fun detectCompression(buffered: BufferedInputStream, nameHint: String): Compression {
+        val lower = nameHint.lowercase()
+        return when {
+            detectXz(buffered) || lower.endsWith(".tar.xz") || lower.endsWith(".txz") || lower.endsWith(".xz") -> Compression.XZ
+            detectZstd(buffered) || lower.endsWith(".zst") -> Compression.ZSTD
+            detectGzip(buffered) || lower.endsWith(".gz") || lower.endsWith(".tgz") -> Compression.GZIP
+            else -> Compression.NONE
+        }
     }
 
     suspend fun installFromUri(
@@ -165,17 +191,11 @@ object RootfsInstaller {
         onProgress: (String) -> Unit
     ): InstallResult = withContext(Dispatchers.IO) {
         try {
-            val lower = displayName.lowercase()
             val stream = context.contentResolver.openInputStream(uri)
                 ?: return@withContext InstallResult(ok = false, message = "no se pudo abrir el archivo seleccionado")
             stream.use { raw ->
                 val buffered = BufferedInputStream(raw, 32 * 1024)
-                val compression = when {
-                    detectXz(buffered) || lower.endsWith(".tar.xz") || lower.endsWith(".txz") || lower.endsWith(".xz") -> Compression.XZ
-                    detectZstd(buffered) || lower.endsWith(".zst") -> Compression.ZSTD
-                    detectGzip(buffered) || lower.endsWith(".gz") || lower.endsWith(".tgz") -> Compression.GZIP
-                    else -> Compression.NONE
-                }
+                val compression = detectCompression(buffered, displayName)
                 val tag = when (compression) {
                     Compression.XZ -> "xz"
                     Compression.ZSTD -> "zstd"
@@ -351,8 +371,9 @@ object RootfsInstaller {
             }
         }
 
+        unwrapSingleRootSubdirIfNeeded(targetDir)
         ensureRootfsRuntimeFiles(targetDir)
-        val hasShell = File(targetDir, "bin/sh").exists() || File(targetDir, "usr/bin/sh").exists()
+        val hasShell = hasShellInDir(targetDir)
         return if (hasShell) {
             InstallResult(
                 ok = true,
@@ -368,19 +389,50 @@ object RootfsInstaller {
         }
     }
 
+    private fun hasShellInDir(dir: File): Boolean =
+        File(dir, "bin/sh").exists() ||
+            File(dir, "usr/bin/sh").exists() ||
+            File(dir, "bin/bash").exists() ||
+            File(dir, "usr/bin/bash").exists()
+
+    private fun unwrapSingleRootSubdirIfNeeded(targetDir: File) {
+        if (hasShellInDir(targetDir)) return
+        val topDirs = targetDir.listFiles()?.filter { it.isDirectory }.orEmpty()
+        if (topDirs.size != 1) return
+        val wrapper = topDirs[0]
+        if (!hasShellInDir(wrapper)) return
+        wrapper.listFiles()?.forEach { child ->
+            val dest = File(targetDir, child.name)
+            if (!dest.exists()) {
+                child.renameTo(dest)
+            }
+        }
+        runCatching { wrapper.deleteRecursively() }
+    }
+
     /**
      * Prepara archivos esenciales para evitar los fallos más frecuentes dentro de proot/chroot:
-     * DNS (/etc/resolv.conf), /etc/hosts, /tmp, /root y puntos de montaje.
+     * DNS (/etc/resolv.conf), /etc/hosts, /tmp, /root, apt sandbox en PRoot y puntos de montaje.
      */
     fun ensureRootfsRuntimeFiles(rootfsDir: File) {
         val etcDir = File(rootfsDir, "etc").apply { mkdirs() }
         val resolv = File(etcDir, "resolv.conf")
         if (!resolv.exists() || resolv.length() == 0L) {
-            resolv.writeText("nameserver 8.8.8.8\nnameserver 1.1.1.1\n")
+            runCatching { resolv.delete() }
+            runCatching { resolv.writeText("nameserver 8.8.8.8\nnameserver 1.1.1.1\n") }
         }
         val hosts = File(etcDir, "hosts")
         if (!hosts.exists() || hosts.length() == 0L) {
-            hosts.writeText("127.0.0.1 localhost\n::1 localhost\n")
+            runCatching { hosts.delete() }
+            runCatching { hosts.writeText("127.0.0.1 localhost\n::1 localhost\n") }
+        }
+        if (File(etcDir, "apt").exists() || File(rootfsDir, "usr/bin/apt-get").exists()) {
+            val aptConfDir = File(etcDir, "apt/apt.conf.d").apply { mkdirs() }
+            File(aptConfDir, "99pi-proot").writeText(
+                "APT::Sandbox::User \"root\";\nDPkg::Lock::Timeout \"60\";\nAcquire::Retries \"3\";\n"
+            )
+            File(rootfsDir, "var/lib/apt/lists/partial").mkdirs()
+            File(rootfsDir, "var/cache/apt/archives/partial").mkdirs()
         }
         listOf("dev", "proc", "sys", "sdcard", "root").forEach {
             File(rootfsDir, it).mkdirs()
