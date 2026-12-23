@@ -3,17 +3,21 @@ package com.example
 import com.example.engine.AgentConversationMessage
 import com.example.engine.AgentToolExchange
 import com.example.engine.LinuxDistro
+import com.example.engine.PI_COMMANDS
+import com.example.engine.PiAgentClient
 import com.example.engine.PiPricing
 import com.example.engine.PiProvider
 import com.example.engine.PiWebFetcher
 import com.example.engine.RootfsInstaller
 import com.example.engine.Vt100TerminalBuffer
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class PiEngineUnitTest {
 
@@ -142,5 +146,44 @@ class PiEngineUnitTest {
         assertFalse(stripped.contains("alert(1)"))
         assertFalse(stripped.contains("color:red"))
         assertFalse(stripped.contains("<h1>"))
+    }
+
+    @Test
+    fun piCommands_includeAllCoreAgentCommands() {
+        val cmds = PI_COMMANDS.map { it.cmd }.toSet()
+        val required = listOf(
+            "/new", "/resume", "/name", "/model", "/thinking", "/tree", "/fork",
+            "/copy", "/export", "/share", "/reload", "/settings", "/hotkeys",
+            "/changelog", "/compact", "/undo", "/diff", "/cost", "/extensions",
+            "/mcp", "/skills", "/pty", "/find", "/grep", "/ls", "/read",
+            "/git", "/clone", "/sh", "/linux", "/backend", "/env", "/theme",
+            "/clear", "/help"
+        )
+        required.forEach { expected ->
+            assertTrue("Missing command $expected", expected in cmds)
+        }
+    }
+
+    @Test
+    fun findWorkspaceFiles_matchesGlobAndBlocksTraversal() = runBlocking {
+        val ws = File(System.getProperty("java.io.tmpdir"), "pi_find_test_${System.nanoTime()}").apply {
+            mkdirs()
+        }
+        try {
+            File(ws, "src/Main.kt").apply { parentFile?.mkdirs(); writeText("fun main(){}") }
+            File(ws, "src/Helper.rs").apply { parentFile?.mkdirs(); writeText("fn hi(){}") }
+            File(ws, ".git/config").apply { parentFile?.mkdirs(); writeText("ignored") }
+
+            val client = PiAgentClient()
+            val ktHits = client.findWorkspaceFiles(ws.absolutePath, ".", "*.kt").getOrThrow()
+            assertTrue(ktHits.contains("Main.kt"))
+            assertFalse(ktHits.contains("Helper.rs"))
+            assertFalse(ktHits.contains("config"))
+
+            val escape = client.findWorkspaceFiles(ws.absolutePath, "../", "*")
+            assertTrue(escape.isFailure)
+        } finally {
+            ws.deleteRecursively()
+        }
     }
 }

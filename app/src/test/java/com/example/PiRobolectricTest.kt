@@ -8,10 +8,15 @@ import com.example.engine.BadgeKind
 import com.example.engine.DiffLine
 import com.example.engine.DiffLineKind
 import com.example.engine.PiCheckpointStore
+import com.example.engine.PiExtensionStore
+import com.example.engine.PiKeyStore
+import com.example.engine.PiProvider
+import com.example.engine.PiProviderConfig
 import com.example.engine.PiSessionStore
 import com.example.engine.PiSkillsStore
 import com.example.engine.TermEntry
 import com.example.engine.ToolKind
+import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -181,5 +186,66 @@ class PiRobolectricTest {
 
         val deleted = store.deleteSkill(added.id)
         assertFalse(deleted.any { it.id == added.id })
+    }
+
+    @Test
+    fun extensionStore_quickCrud_parseJson_and_scanWorkspace() {
+        val ctx = appContext()
+        val store = PiExtensionStore(ctx)
+        val afterAdd = store.addQuickExtension(
+            name = "reviewer",
+            description = "Revisa cambios",
+            slashCmd = "review",
+            actionType = "prompt",
+            payload = "Revisa el diff",
+            systemPrompt = "Sé conciso"
+        )
+        val added = afterAdd.first { it.name == "reviewer" }
+        assertTrue(added.enabled)
+        assertEquals("/review", added.commands.first().cmd)
+
+        val toggled = store.toggleExtension(added.id, false)
+        assertFalse(toggled.first { it.id == added.id }.enabled)
+
+        val sample = store.parseExtensionJson(JSONObject(PiExtensionStore.SAMPLE_MANIFEST_JSON))
+        assertNotNull(sample)
+        assertEquals("android-check", sample!!.name)
+        assertEquals("/audit", sample.commands.first().cmd)
+        assertEquals(1, sample.tools.size)
+
+        val ws = File(ctx.cacheDir, "ws_ext_test").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        val extDir = File(ws, ".pi/extensions").apply { mkdirs() }
+        File(extDir, "hello.json").writeText(
+            JSONObject()
+                .put("name", "ws-hello")
+                .put("description", "ext workspace")
+                .toString()
+        )
+        File(extDir, "ping.sh").writeText("#!/bin/sh\necho pong\n")
+
+        val (scanned, discovered) = store.scanWorkspaceExtensions(ws.absolutePath)
+        assertEquals(2, discovered)
+        assertTrue(scanned.any { it.name == "ws-hello" && it.source == "workspace" })
+        assertTrue(scanned.any { it.name == "ping.sh" && it.commands.any { c -> c.cmd == "/ping" } })
+
+        val afterDelete = store.deleteExtension(added.id)
+        assertFalse(afterDelete.any { it.id == added.id })
+        ws.deleteRecursively()
+    }
+
+    @Test
+    fun keyStore_persistsThinkingLevel() {
+        val ks = PiKeyStore(appContext())
+        val cfg = PiProviderConfig(
+            provider = PiProvider.ANTHROPIC,
+            model = "claude-sonnet-4-5",
+            baseUrl = PiProvider.ANTHROPIC.defaultBaseUrl,
+            thinkingLevel = "high"
+        )
+        ks.saveProviderConfig(cfg)
+        assertEquals("high", ks.loadProviderConfig().thinkingLevel)
     }
 }

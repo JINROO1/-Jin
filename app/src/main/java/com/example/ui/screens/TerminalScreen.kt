@@ -30,6 +30,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -73,6 +74,7 @@ import com.example.engine.PI_COMMANDS
 import com.example.engine.PermDecision
 import com.example.engine.PiMode
 import com.example.engine.PiUiState
+import com.example.engine.SlashCommand
 import com.example.engine.TermEntry
 import com.example.ui.components.BrailleSpinner
 import com.example.ui.components.CompactNoteView
@@ -147,10 +149,26 @@ fun TerminalScreen(
         }
     }
 
-    val autocompleteCommands = remember(state.promptText) {
+    val allCommands = remember(state.extensions) {
+        val extCmds = state.extensions
+            .filter { it.enabled }
+            .flatMap { ext ->
+                ext.commands.map { c ->
+                    SlashCommand(
+                        cmd = c.cmd,
+                        description = "[${ext.name}] ${c.description}",
+                        takesArgs = c.actionType == "prompt" || c.payload.contains("{{input}}")
+                    )
+                }
+            }
+        PI_COMMANDS + extCmds
+    }
+
+    val autocompleteCommands = remember(state.promptText, allCommands) {
         val raw = state.promptText
         if (raw.startsWith("/") && !raw.contains(" ")) {
-            PI_COMMANDS.filter { it.cmd.startsWith(raw.lowercase()) }
+            val q = raw.lowercase()
+            allCommands.filter { it.cmd.lowercase().startsWith(q) || it.description.lowercase().contains(q.removePrefix("/")) && q.length > 2 }
         } else emptyList()
     }
 
@@ -176,28 +194,33 @@ fun TerminalScreen(
                 shape = RoundedCornerShape(18.dp)
             )
     ) {
-        // Barra de título de terminal
+        // Barra de título de terminal (compacta, sin ocultar el título)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(palette.overlay.copy(alpha = 0.65f))
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+                .padding(start = 10.dp, end = 2.dp, top = 2.dp, bottom = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(0.dp)
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Box(Modifier.size(10.dp).clip(CircleShape).background(palette.accents.red))
-                Box(Modifier.size(10.dp).clip(CircleShape).background(palette.accents.amber))
-                Box(Modifier.size(10.dp).clip(CircleShape).background(palette.accents.green))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(end = 6.dp)
+            ) {
+                Box(Modifier.size(8.dp).clip(CircleShape).background(palette.accents.red))
+                Box(Modifier.size(8.dp).clip(CircleShape).background(palette.accents.amber))
+                Box(Modifier.size(8.dp).clip(CircleShape).background(palette.accents.green))
             }
             Text(
-                text = "pi — ~/browknow/core · ${state.backend.key}",
+                text = "pi · ${state.backend.key}",
                 fontFamily = JetBrainsMonoFamily,
-                fontSize = 11.5.sp,
+                fontSize = 11.sp,
                 color = palette.dim,
                 maxLines = 1,
+                softWrap = false,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f).padding(horizontal = 4.dp)
+                modifier = Modifier.weight(1f)
             )
             TerminalHeaderChip(label = "◫", tag = "btn_open_sessions", onClick = onOpenSessions)
             TerminalHeaderChip(label = "⚡", tag = "btn_open_mcp", onClick = onOpenMcp)
@@ -211,7 +234,7 @@ fun TerminalScreen(
                         imageVector = Icons.Outlined.Tune,
                         contentDescription = "Consola de diseño",
                         tint = palette.pri,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(16.dp)
                     )
                 }
             }
@@ -312,12 +335,15 @@ fun TerminalScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 10.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                            .padding(horizontal = 8.dp, vertical = 1.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         val quickPrompts = listOf(
-                            "/provider",
-                            "/sessions",
+                            "/help",
+                            "/model",
+                            "/thinking",
+                            "/extensions",
+                            "/tree",
                             "/mcp",
                             "/pty",
                             "/git status",
@@ -327,24 +353,31 @@ fun TerminalScreen(
                             Box(
                                 modifier = Modifier
                                     .minimumInteractiveComponentSize()
-                                    .clip(RoundedCornerShape(99.dp))
-                                    .background(palette.surface.copy(alpha = 0.85f))
-                                    .border(1.dp, palette.border, RoundedCornerShape(99.dp))
-                                    .clickable { onSubmit(q) }
-                                    .padding(horizontal = 12.dp, vertical = 7.dp)
+                                    .clickable { onSubmit(q) },
+                                contentAlignment = Alignment.Center
                             ) {
-                                Text(
-                                    text = q,
-                                    fontFamily = JetBrainsMonoFamily,
-                                    fontSize = 11.sp,
-                                    color = palette.dim
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(99.dp))
+                                        .background(palette.surface.copy(alpha = 0.85f))
+                                        .border(1.dp, palette.border, RoundedCornerShape(99.dp))
+                                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                                ) {
+                                    Text(
+                                        text = q,
+                                        fontFamily = JetBrainsMonoFamily,
+                                        fontSize = 10.5.sp,
+                                        color = palette.dim,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
                             }
                         }
                     }
                 }
 
-                // Popup de autocompletado de comandos slash
+                // Popup de autocompletado de comandos slash (scrollable, incluye extensiones)
                 AnimatedVisibility(visible = autocompleteCommands.isNotEmpty()) {
                     Column(
                         modifier = Modifier
@@ -353,9 +386,10 @@ fun TerminalScreen(
                             .clip(RoundedCornerShape(10.dp))
                             .background(palette.overlay)
                             .border(1.dp, palette.pri.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
-                            .heightIn(max = if (imeVisible) 132.dp else 176.dp)
+                            .heightIn(max = if (imeVisible) 140.dp else 220.dp)
+                            .verticalScroll(rememberScrollState())
                     ) {
-                        autocompleteCommands.take(if (imeVisible) 3 else 5).forEach { cmd ->
+                        autocompleteCommands.forEach { cmd ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -373,16 +407,19 @@ fun TerminalScreen(
                                     color = palette.accents.amber,
                                     fontFamily = JetBrainsMonoFamily,
                                     fontWeight = FontWeight.Bold,
-                                    fontSize = 12.sp,
-                                    modifier = Modifier.width(84.dp)
+                                    fontSize = 11.5.sp,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.width(96.dp)
                                 )
                                 Text(
                                     text = cmd.description,
                                     color = palette.dim,
                                     fontFamily = JetBrainsMonoFamily,
-                                    fontSize = 11.sp,
+                                    fontSize = 10.5.sp,
                                     maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
                                 )
                             }
                         }
@@ -510,9 +547,9 @@ fun TerminalScreen(
                             if (state.promptText.isEmpty()) {
                                 Text(
                                     text = if (state.busy) {
-                                        "pi está trabajando… (esc para interrumpir)"
+                                        "pi trabajando… (esc)"
                                     } else {
-                                        "pídele algo a pi… ( / para comandos )"
+                                        "pídele algo a pi… (/ comandos)"
                                     },
                                     color = palette.faint,
                                     fontFamily = JetBrainsMonoFamily,
@@ -585,16 +622,30 @@ fun TerminalScreen(
                         fontFamily = JetBrainsMonoFamily,
                         fontSize = 10.5.sp,
                         color = palette.dim,
+                        maxLines = 1,
+                        softWrap = false,
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .clickable(onClick = onCycleModel)
                             .padding(vertical = 4.dp)
                     )
+                    if (state.providerConfig.thinkingLevel != "off") {
+                        Text(
+                            text = "think:${state.providerConfig.thinkingLevel}",
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 10.sp,
+                            color = palette.accents.cyan,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
                     Text(
                         text = "main*",
                         fontFamily = JetBrainsMonoFamily,
                         fontSize = 10.5.sp,
-                        color = palette.accents.violet
+                        color = palette.accents.violet,
+                        maxLines = 1,
+                        softWrap = false
                     )
                     if (state.busy) {
                         Row(
@@ -668,20 +719,27 @@ private fun TerminalHeaderChip(label: String, tag: String, onClick: () -> Unit) 
     Box(
         modifier = Modifier
             .minimumInteractiveComponentSize()
-            .clip(RoundedCornerShape(7.dp))
-            .background(palette.bg1)
-            .border(1.dp, palette.border, RoundedCornerShape(7.dp))
             .clickable(onClick = onClick)
-            .testTag(tag)
-            .padding(horizontal = 9.dp, vertical = 5.dp),
+            .testTag(tag),
         contentAlignment = Alignment.Center
     ) {
-        Text(
-            text = label,
-            fontFamily = JetBrainsMonoFamily,
-            fontSize = 11.sp,
-            color = palette.dim
-        )
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(palette.bg1)
+                .border(1.dp, palette.border, RoundedCornerShape(6.dp))
+                .padding(horizontal = 7.dp, vertical = 4.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = label,
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 11.sp,
+                color = palette.dim,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
     }
 }
 
@@ -769,9 +827,9 @@ private fun UserMessageRow(
         }
     } else {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.Top
+            verticalAlignment = Alignment.CenterVertically
         ) {
             Text("❯", color = palette.accents.amber, fontFamily = JetBrainsMonoFamily, fontWeight = FontWeight.Bold)
             Text(
@@ -783,28 +841,40 @@ private fun UserMessageRow(
                 lineHeight = (fx.fontSizeSp * fx.lineHeight).sp,
                 modifier = Modifier.weight(1f)
             )
-            if (enabled) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
                 Text(
-                    text = "✎",
-                    color = palette.dim,
+                    text = entry.time,
+                    color = palette.faint,
                     fontFamily = JetBrainsMonoFamily,
-                    fontSize = 11.sp,
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .clickable {
-                            draft = entry.text
-                            editing = true
-                        }
-                        .testTag("user_edit_btn")
-                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                    fontSize = 9.5.sp,
+                    maxLines = 1,
+                    softWrap = false
                 )
+                if (enabled) {
+                    Box(
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clickable {
+                                draft = entry.text
+                                editing = true
+                            }
+                            .testTag("user_edit_btn"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "✎",
+                            color = palette.dim,
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
             }
-            Text(
-                text = entry.time,
-                color = palette.faint,
-                fontFamily = JetBrainsMonoFamily,
-                fontSize = 10.sp
-            )
         }
     }
 }

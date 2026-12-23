@@ -39,6 +39,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -133,6 +134,10 @@ private fun PiTerminalAppShell(
     val exportFolderPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri -> if (uri != null) vm.exportWorkspaceFolder(uri) }
+
+    val extPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri -> if (uri != null) vm.importExtensionFromUri(uri) }
 
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -429,16 +434,26 @@ private fun PiTerminalAppShell(
             )
         }
 
-        // Diálogo de servidores MCP (Streamable HTTP JSON-RPC) y Skills locales
+        // Diálogo de servidores MCP, Extensiones Pi y Skills locales
         if (state.mcpDialogOpen) {
             McpAndSkillsDialog(
+                initialTab = state.mcpDialogInitialTab,
                 servers = state.mcpServers,
                 discoveredTools = state.mcpTools,
+                extensions = state.extensions,
                 skills = state.skills,
                 onAddServer = vm::addMcpServer,
                 onToggleServer = vm::toggleMcpServer,
                 onDeleteServer = vm::deleteMcpServer,
                 onRefreshMcpTools = { vm.refreshMcpTools(silent = false) },
+                onImportExtension = {
+                    extPicker.launch(arrayOf("application/json", "text/*", "application/javascript", "application/octet-stream"))
+                },
+                onAddQuickExtension = vm::addQuickExtension,
+                onInstallSampleExtension = vm::installSampleExtension,
+                onToggleExtension = vm::toggleExtension,
+                onDeleteExtension = vm::deleteExtension,
+                onReloadExtensions = vm::reloadExtensionsAndContext,
                 onAddSkill = vm::addSkill,
                 onToggleSkill = vm::toggleSkill,
                 onDeleteSkill = vm::deleteSkill,
@@ -481,24 +496,25 @@ private fun TopGlassNav(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(palette.bg0.copy(alpha = 0.80f))
-            .padding(horizontal = 14.dp, vertical = if (compact) 4.dp else 10.dp),
+            .background(palette.bg0.copy(alpha = 0.85f))
+            .padding(horizontal = 10.dp, vertical = if (compact) 2.dp else 4.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         // Logo π
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(9.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier
+                .weight(1f)
                 .minimumInteractiveComponentSize()
                 .clickable(onClick = onLogoClick)
         ) {
             Box(
                 modifier = Modifier
-                    .size(if (compact) 28.dp else 34.dp)
-                    .shadow(12.dp, RoundedCornerShape(9.dp), ambientColor = palette.pri, spotColor = palette.pri)
-                    .clip(RoundedCornerShape(9.dp))
+                    .size(if (compact) 26.dp else 30.dp)
+                    .shadow(10.dp, RoundedCornerShape(8.dp), ambientColor = palette.pri, spotColor = palette.pri)
+                    .clip(RoundedCornerShape(8.dp))
                     .background(Brush.linearGradient(listOf(palette.priBright, palette.pri))),
                 contentAlignment = Alignment.Center
             ) {
@@ -506,8 +522,10 @@ private fun TopGlassNav(
                     text = "π",
                     fontFamily = JetBrainsMonoFamily,
                     fontWeight = FontWeight.Bold,
-                    fontSize = if (compact) 16.sp else 20.sp,
-                    color = palette.bg0
+                    fontSize = if (compact) 15.sp else 18.sp,
+                    color = palette.bg0,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
             Column {
@@ -515,96 +533,126 @@ private fun TopGlassNav(
                     text = "pi/ui",
                     fontFamily = JetBrainsMonoFamily,
                     fontWeight = FontWeight.Bold,
-                    fontSize = if (compact) 13.sp else 14.sp,
-                    color = palette.text
+                    fontSize = if (compact) 12.5.sp else 13.5.sp,
+                    color = palette.text,
+                    maxLines = 1,
+                    softWrap = false
                 )
                 if (!compact) {
                     Text(
                         text = "fósforo · android 15",
                         fontFamily = JetBrainsMonoFamily,
                         fontSize = 9.sp,
-                        letterSpacing = 1.2.sp,
-                        color = palette.dim
+                        letterSpacing = 0.6.sp,
+                        color = palette.dim,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }
         }
 
-        Spacer(Modifier.weight(1f))
-
-        // Botón proveedor / API Key
+        // Controles compactos en línea sin saltos verticales
         Row(
-            modifier = Modifier
-                .minimumInteractiveComponentSize()
-                .clip(RoundedCornerShape(9.dp))
-                .background(palette.surface)
-                .border(1.dp, if (apiReady) palette.accents.green.copy(alpha = 0.55f) else palette.accents.amber.copy(alpha = 0.55f), RoundedCornerShape(9.dp))
-                .clickable(onClick = onOpenApi)
-                .testTag("nav_api_button")
-                .padding(horizontal = 9.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
+            // Botón proveedor / API Key
             Box(
                 modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(if (apiReady) palette.accents.green else palette.accents.amber)
-            )
-            Text(
-                text = "API",
-                fontFamily = JetBrainsMonoFamily,
-                fontWeight = FontWeight.Bold,
-                fontSize = 11.sp,
-                color = if (apiReady) palette.accents.green else palette.accents.amber
-            )
-        }
+                    .wrapContentWidth()
+                    .minimumInteractiveComponentSize()
+                    .clickable(onClick = onOpenApi)
+                    .testTag("nav_api_button"),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(palette.surface)
+                        .border(
+                            1.dp,
+                            if (apiReady) palette.accents.green.copy(alpha = 0.55f) else palette.accents.amber.copy(alpha = 0.55f),
+                            RoundedCornerShape(8.dp)
+                        )
+                        .padding(horizontal = 9.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(if (apiReady) palette.accents.green else palette.accents.amber)
+                    )
+                    Text(
+                        text = "API",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.sp,
+                        color = if (apiReady) palette.accents.green else palette.accents.amber,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
 
-        // Botón sonido
-        Row(
-            modifier = Modifier
-                .minimumInteractiveComponentSize()
-                .clip(RoundedCornerShape(9.dp))
-                .background(palette.surface)
-                .border(1.dp, if (soundOn) palette.priDim else palette.border, RoundedCornerShape(9.dp))
-                .clickable(onClick = onToggleSound)
-                .testTag("nav_sound_button")
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
+            // Botón sonido (compacto)
             Box(
                 modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(if (soundOn) palette.pri else palette.faint)
-            )
-            Text(
-                text = if (soundOn) "sonido" else "silencio",
-                fontFamily = JetBrainsMonoFamily,
-                fontSize = 11.sp,
-                color = if (soundOn) palette.pri else palette.dim
-            )
-        }
+                    .wrapContentWidth()
+                    .minimumInteractiveComponentSize()
+                    .clickable(onClick = onToggleSound)
+                    .testTag("nav_sound_button"),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(palette.surface)
+                        .border(1.dp, if (soundOn) palette.priDim else palette.border, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (soundOn) "♪" else "∅",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp,
+                        color = if (soundOn) palette.pri else palette.dim,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
 
-        // Botón exportar tema
-        Box(
-            modifier = Modifier
-                .minimumInteractiveComponentSize()
-                .clip(RoundedCornerShape(9.dp))
-                .background(Brush.linearGradient(listOf(palette.priBright, palette.pri)))
-                .clickable(onClick = onExport)
-                .testTag("nav_export_button")
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                text = "↓ exportar",
-                fontFamily = JetBrainsMonoFamily,
-                fontWeight = FontWeight.Bold,
-                fontSize = 11.5.sp,
-                color = palette.bg0
-            )
+            // Botón exportar tema (compacto, nunca se apila verticalmente)
+            Box(
+                modifier = Modifier
+                    .wrapContentWidth()
+                    .minimumInteractiveComponentSize()
+                    .clickable(onClick = onExport)
+                    .testTag("nav_export_button"),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Brush.linearGradient(listOf(palette.priBright, palette.pri)))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "↓",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp,
+                        color = palette.bg0,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
         }
     }
 }

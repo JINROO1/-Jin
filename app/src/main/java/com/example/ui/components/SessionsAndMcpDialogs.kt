@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.engine.McpToolDef
+import com.example.engine.PiExtensionItem
 import com.example.engine.PiMcpServerConfig
 import com.example.engine.PiSkillItem
 import com.example.engine.SavedSessionInfo
@@ -276,25 +277,40 @@ fun SessionsDialog(
 
 @Composable
 fun McpAndSkillsDialog(
+    initialTab: Int = 0,
     servers: List<PiMcpServerConfig>,
     discoveredTools: List<McpToolDef>,
+    extensions: List<PiExtensionItem>,
     skills: List<PiSkillItem>,
     onAddServer: (name: String, urlOrCmd: String, token: String?, transport: String) -> Unit,
     onToggleServer: (String, Boolean) -> Unit,
     onDeleteServer: (String) -> Unit,
     onRefreshMcpTools: () -> Unit,
+    onImportExtension: () -> Unit,
+    onAddQuickExtension: (name: String, desc: String, slashCmd: String, actionType: String, payload: String, systemPrompt: String) -> Unit,
+    onInstallSampleExtension: () -> Unit,
+    onToggleExtension: (String, Boolean) -> Unit,
+    onDeleteExtension: (String) -> Unit,
+    onReloadExtensions: () -> Unit,
     onAddSkill: (name: String, desc: String, prompt: String) -> Unit,
     onToggleSkill: (String, Boolean) -> Unit,
     onDeleteSkill: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     val palette = PiTheme.palette
-    var tab by remember { mutableStateOf(0) } // 0=MCP, 1=Skills
+    var tab by remember(initialTab) { mutableStateOf(initialTab.coerceIn(0, 2)) } // 0=MCP, 1=Ext, 2=Skills
 
     var srvName by remember { mutableStateOf("") }
     var srvUrl by remember { mutableStateOf("") }
     var srvToken by remember { mutableStateOf("") }
     var srvTransport by remember { mutableStateOf("http") }
+
+    var extName by remember { mutableStateOf("") }
+    var extDesc by remember { mutableStateOf("") }
+    var extCmd by remember { mutableStateOf("") }
+    var extActionType by remember { mutableStateOf("prompt") } // "prompt" | "shell" | "http"
+    var extPayload by remember { mutableStateOf("") }
+    var extSysPrompt by remember { mutableStateOf("") }
 
     var skName by remember { mutableStateOf("") }
     var skDesc by remember { mutableStateOf("") }
@@ -322,7 +338,16 @@ fun McpAndSkillsDialog(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("⚙ MCP & skills del agente", fontFamily = JetBrainsMonoFamily, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = palette.pri)
+                Text(
+                    "⚙ MCP · extensiones · skills",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                    color = palette.pri,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
                 Text(
                     "✕",
                     fontFamily = JetBrainsMonoFamily,
@@ -332,9 +357,10 @@ fun McpAndSkillsDialog(
                 )
             }
 
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 TabChip("MCP (${servers.size})", tab == 0, Modifier.weight(1f)) { tab = 0 }
-                TabChip("Skills (${skills.count { it.enabled }})", tab == 1, Modifier.weight(1f)) { tab = 1 }
+                TabChip("Ext (${extensions.count { it.enabled }})", tab == 1, Modifier.weight(1f)) { tab = 1 }
+                TabChip("Skills (${skills.count { it.enabled }})", tab == 2, Modifier.weight(1f)) { tab = 2 }
             }
 
             HorizontalDivider(color = palette.border)
@@ -427,6 +453,148 @@ fun McpAndSkillsDialog(
                 ) {
                     Text("+ añadir MCP", fontFamily = JetBrainsMonoFamily, fontWeight = FontWeight.Bold, fontSize = 12.sp, color = palette.bg0)
                 }
+            } else if (tab == 1) {
+                Text(
+                    "Soporte seguro para Android (sin carga dinámica .dex/.so): manifiestos JSON (pi-extension.json), scripts en PRoot/sh (.sh, .js, .ts, .py), comandos /slash, tools LLM y webhooks HTTP anti-SSRF.",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 10.5.sp,
+                    color = palette.dim
+                )
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(palette.pri)
+                            .clickable(onClick = onImportExtension)
+                            .testTag("ext_import_btn")
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("◫ importar archivo", fontFamily = JetBrainsMonoFamily, fontWeight = FontWeight.Bold, fontSize = 10.5.sp, color = palette.bg0, maxLines = 1, softWrap = false)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(palette.bg1)
+                            .border(1.dp, palette.pri.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                            .clickable(onClick = onReloadExtensions)
+                            .testTag("ext_reload_btn")
+                            .padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("↻ /reload", fontFamily = JetBrainsMonoFamily, fontSize = 10.5.sp, color = palette.pri, maxLines = 1, softWrap = false)
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(palette.bg1)
+                        .border(1.dp, palette.border, RoundedCornerShape(8.dp))
+                        .clickable(onClick = onInstallSampleExtension)
+                        .testTag("ext_sample_btn")
+                        .padding(vertical = 7.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("+ instalar extensión de ejemplo (android-check)", fontFamily = JetBrainsMonoFamily, fontSize = 10.5.sp, color = palette.accents.cyan, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+
+                if (extensions.isEmpty()) {
+                    Text(
+                        "Sin extensiones instaladas. Importa un .json/.sh/.js/.py o coloca archivos en <workspace>/.pi/extensions/ y usa /reload.",
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 10.5.sp,
+                        color = palette.faint
+                    )
+                }
+                extensions.forEach { ext ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(palette.bg1)
+                            .border(1.dp, if (ext.enabled) palette.pri.copy(alpha = 0.5f) else palette.border, RoundedCornerShape(9.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "${ext.name} [${ext.source}]",
+                                fontFamily = JetBrainsMonoFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.5.sp,
+                                color = palette.priBright,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                "${ext.commands.size} cmd · ${ext.tools.size} tool · ${ext.hooks.size} hook" +
+                                    if (ext.commands.isNotEmpty()) " (${ext.commands.joinToString(" ") { it.cmd }})" else "",
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 9.5.sp,
+                                color = palette.faint,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Switch(
+                            checked = ext.enabled,
+                            onCheckedChange = { onToggleExtension(ext.id, it) },
+                            colors = SwitchDefaults.colors(checkedThumbColor = palette.pri, checkedTrackColor = palette.pri.copy(alpha = 0.25f))
+                        )
+                        Text(
+                            "✕",
+                            fontFamily = JetBrainsMonoFamily,
+                            color = palette.accents.red,
+                            modifier = Modifier.minimumInteractiveComponentSize().clickable { onDeleteExtension(ext.id) }.padding(6.dp)
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(2.dp))
+                Text("crear extensión rápida", fontFamily = JetBrainsMonoFamily, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = palette.dim)
+                CompactInput("nombre (ej: review)", extName) { extName = it }
+                CompactInput("descripción corta", extDesc) { extDesc = it }
+                CompactInput("comando slash (ej: /review)", extCmd) { extCmd = it }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TabChip("prompt", extActionType == "prompt", Modifier.weight(1f)) { extActionType = "prompt" }
+                    TabChip("shell", extActionType == "shell", Modifier.weight(1f)) { extActionType = "shell" }
+                    TabChip("http", extActionType == "http", Modifier.weight(1f)) { extActionType = "http" }
+                }
+                CompactInput(
+                    when (extActionType) {
+                        "shell" -> "comando shell (usa {{input}} opcional)"
+                        "http" -> "https://tu-webhook/pi-ext"
+                        else -> "prompt para enviar al agente Pi"
+                    },
+                    extPayload,
+                    singleLine = extActionType != "prompt"
+                ) { extPayload = it }
+                CompactInput("prompt extra de sistema (opcional)", extSysPrompt, singleLine = false) { extSysPrompt = it }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(palette.pri)
+                        .clickable {
+                            if (extName.isNotBlank() && (extPayload.isNotBlank() || extSysPrompt.isNotBlank())) {
+                                onAddQuickExtension(extName, extDesc, extCmd, extActionType, extPayload, extSysPrompt)
+                                extName = ""; extDesc = ""; extCmd = ""; extPayload = ""; extSysPrompt = ""
+                            }
+                        }
+                        .testTag("ext_save_btn")
+                        .padding(vertical = 9.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("+ guardar extensión", fontFamily = JetBrainsMonoFamily, fontWeight = FontWeight.Bold, fontSize = 12.sp, color = palette.bg0)
+                }
             } else {
                 Text(
                     "Las skills activas se inyectan en el prompt de sistema del agente Pi.",
@@ -506,8 +674,11 @@ private fun TabChip(label: String, selected: Boolean, modifier: Modifier = Modif
             label,
             fontFamily = JetBrainsMonoFamily,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-            fontSize = 11.5.sp,
-            color = if (selected) palette.pri else palette.dim
+            fontSize = 11.sp,
+            color = if (selected) palette.pri else palette.dim,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }

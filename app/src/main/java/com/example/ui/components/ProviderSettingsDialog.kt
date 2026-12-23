@@ -61,6 +61,7 @@ fun ProviderSettingsDialog(
     var model by remember(initialConfig) { mutableStateOf(initialConfig.model) }
     var baseUrl by remember(initialConfig) { mutableStateOf(initialConfig.baseUrl) }
     var useRootfs by remember(initialConfig) { mutableStateOf(initialConfig.executeShellInRootfs) }
+    var thinkingLevel by remember(initialConfig) { mutableStateOf(initialConfig.thinkingLevel.ifBlank { "off" }) }
     var systemPrompt by remember(initialConfig) { mutableStateOf(initialConfig.customSystemPrompt) }
     var apiKeyInput by remember(provider) { mutableStateOf("") }
     var showKey by remember { mutableStateOf(false) }
@@ -241,6 +242,45 @@ fun ProviderSettingsDialog(
                 onValueChange = { systemPrompt = it }
             )
 
+            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Text(
+                    text = "razonamiento (/thinking)",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 10.5.sp,
+                    color = palette.dim
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf("off", "low", "medium", "high").forEach { lvl ->
+                        val selected = thinkingLevel == lvl
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (selected) palette.pri.copy(alpha = 0.16f) else palette.bg1)
+                                .border(1.dp, if (selected) palette.pri else palette.border, RoundedCornerShape(8.dp))
+                                .clickable { thinkingLevel = lvl }
+                                .testTag("thinking_chip_$lvl")
+                                .padding(vertical = 7.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = lvl,
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 11.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                color = if (selected) palette.pri else palette.dim,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+            }
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -296,7 +336,8 @@ fun ProviderSettingsDialog(
                                     model = model.trim().ifBlank { provider.defaultModel },
                                     baseUrl = baseUrl.trim().ifBlank { provider.defaultBaseUrl },
                                     executeShellInRootfs = useRootfs,
-                                    customSystemPrompt = systemPrompt.trim()
+                                    customSystemPrompt = systemPrompt.trim(),
+                                    thinkingLevel = thinkingLevel
                                 ),
                                 apiKeyInput.takeIf { it.isNotBlank() }
                             )

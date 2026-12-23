@@ -44,7 +44,9 @@ class PiAgentClient(
         backend: LinuxBackend,
         distro: LinuxDistro,
         activeSkills: List<PiSkillItem>,
-        mcpTools: List<McpToolDef>
+        mcpTools: List<McpToolDef>,
+        extensionTools: List<PiExtensionToolDef>,
+        activeExtensions: List<PiExtensionItem>
     ): String = buildString {
         appendLine("Eres pi, un agente de ingeniería de software que opera dentro de Android.")
         appendLine("Responde en español salvo que el usuario pida otro idioma, de forma directa y concisa.")
@@ -53,13 +55,27 @@ class PiAgentClient(
         appendLine("- Backend Linux: ${backend.label}, rootfs ${distro.label} (${if (diag.rootfsInstalled) "instalado" else "pendiente"})")
         appendLine("- libproot.so: ${if (diag.prootBinaryPresent) "presente" else "no presente"} | Motor nativo: ${PiNativeBridge.engineLabel}")
         appendLine("- Workspace confinado: ${diag.workspaceDir}")
-        appendLine("Herramientas: list_files, read_file, edit_file, write_file, delete_file, move_file, grep_search, web_fetch, run_shell, git_status, git_diff, git_log, git_commit, spawn_subagent" +
-            if (mcpTools.isNotEmpty()) ", más ${mcpTools.size} herramientas MCP: ${mcpTools.joinToString { it.exposedName }}" else ".")
+        val extraSummary = buildList {
+            if (mcpTools.isNotEmpty()) add("${mcpTools.size} MCP: ${mcpTools.joinToString { it.exposedName }}")
+            if (extensionTools.isNotEmpty()) add("${extensionTools.size} extensiones: ${extensionTools.joinToString { it.exposedName }}")
+        }
+        appendLine(
+            "Herramientas: list_files, find_files, read_file, edit_file, write_file, delete_file, move_file, grep_search, web_fetch, run_shell, git_status, git_diff, git_log, git_commit, spawn_subagent" +
+                if (extraSummary.isNotEmpty()) ", más ${extraSummary.joinToString("; ")}" else "."
+        )
         if (activeSkills.isNotEmpty()) {
             appendLine()
             appendLine("Skills activas:")
             activeSkills.forEach { sk ->
                 appendLine("- [${sk.name}]: ${sk.promptContent}")
+            }
+        }
+        val extPrompts = activeExtensions.filter { it.systemPrompt.isNotBlank() }
+        if (extPrompts.isNotEmpty()) {
+            appendLine()
+            appendLine("Extensiones Pi activas:")
+            extPrompts.forEach { ext ->
+                appendLine("- [${ext.name}]: ${ext.systemPrompt}")
             }
         }
         if (config.customSystemPrompt.isNotBlank()) {
@@ -69,8 +85,13 @@ class PiAgentClient(
         }
     }
 
-    private fun openAiToolsSchema(mcpTools: List<McpToolDef>, allowSubagent: Boolean): JSONArray = JSONArray().apply {
+    private fun openAiToolsSchema(
+        mcpTools: List<McpToolDef>,
+        extensionTools: List<PiExtensionToolDef>,
+        allowSubagent: Boolean
+    ): JSONArray = JSONArray().apply {
         put(fnTool("list_files", "Lista archivos y directorios dentro del workspace.", JSONObject().put("path", strProp("Ruta relativa (por defecto '.')")).put("max_depth", intProp("Profundidad máxima (1-6)"))))
+        put(fnTool("find_files", "Busca archivos por nombre o patrón glob (* y ?) dentro del workspace.", JSONObject().put("pattern", strProp("Patrón o subcadena (ej: *.kt, main, Cargo.toml)")).put("path", strProp("Subcarpeta inicial opcional (por defecto '.')")).put("max_results", intProp("Máximo de resultados (1-200)")), listOf("pattern")))
         put(fnTool("read_file", "Lee un archivo del workspace con números de línea.", JSONObject().put("path", strProp("Ruta relativa")).put("start_line", intProp("Línea inicial (1-based)")).put("end_line", intProp("Línea final")), listOf("path")))
         put(fnTool("write_file", "Crea o sobrescribe un archivo dentro del workspace.", JSONObject().put("path", strProp("Ruta relativa")).put("content", strProp("Contenido completo del archivo")), listOf("path", "content")))
         put(fnTool("edit_file", "Reemplaza exactamente una coincidencia única en un archivo.", JSONObject().put("path", strProp("Ruta relativa")).put("old_str", strProp("Texto exacto a reemplazar")).put("new_str", strProp("Nuevo texto")), listOf("path", "old_str", "new_str")))
@@ -92,11 +113,21 @@ class PiAgentClient(
             }
             put(JSONObject().put("type", "function").put("function", JSONObject().put("name", t.exposedName).put("description", t.description).put("parameters", params)))
         }
+        extensionTools.forEach { t ->
+            val params = runCatching { JSONObject(t.inputSchemaJson) }.getOrElse {
+                JSONObject().put("type", "object").put("properties", JSONObject())
+            }
+            put(JSONObject().put("type", "function").put("function", JSONObject().put("name", t.exposedName).put("description", "[ext:${t.extensionName}] ${t.description}").put("parameters", params)))
+        }
     }
 
-    private fun anthropicToolsSchema(mcpTools: List<McpToolDef>, allowSubagent: Boolean): JSONArray {
+    private fun anthropicToolsSchema(
+        mcpTools: List<McpToolDef>,
+        extensionTools: List<PiExtensionToolDef>,
+        allowSubagent: Boolean
+    ): JSONArray {
         val out = JSONArray()
-        val oa = openAiToolsSchema(mcpTools, allowSubagent)
+        val oa = openAiToolsSchema(mcpTools, extensionTools, allowSubagent)
         for (i in 0 until oa.length()) {
             val fn = oa.getJSONObject(i).getJSONObject("function")
             out.put(
@@ -138,6 +169,8 @@ class PiAgentClient(
         distro: LinuxDistro,
         launchPlan: LaunchPlan?,
         checkpointStore: PiCheckpointStore? = null,
+        activeExtensions: List<PiExtensionItem> = emptyList(),
+        extensionStore: PiExtensionStore? = null,
         allowSubagent: Boolean = true,
         onEvent: suspend (AgentLoopEvent) -> Unit,
         requestPermission: suspend (command: String, isRealShell: Boolean) -> PermDecision
@@ -152,18 +185,22 @@ class PiAgentClient(
             return null
         }
 
-        val systemPrompt = buildSystemPrompt(config, diag, backend, distro, activeSkills, mcpTools)
+        val extTools = activeExtensions.flatMap { it.tools }
+        val systemPrompt = buildSystemPrompt(config, diag, backend, distro, activeSkills, mcpTools, extTools, activeExtensions)
         val mcpMap = mcpTools.associateBy { it.exposedName }
+        val extToolMap = extTools.associateBy { it.exposedName }
         val serverMap = mcpServers.associateBy { it.id }
 
         return if (config.provider.wireFormat == "anthropic") {
             runAnthropicStreamingLoop(
-                config, apiKey, url, systemPrompt, history, attachments, activeSkills, mcpTools, mcpMap, serverMap, mcpClient,
+                config, apiKey, url, systemPrompt, history, attachments, activeSkills, mcpTools, mcpMap,
+                extTools, extToolMap, activeExtensions, extensionStore, serverMap, mcpClient,
                 diag, backend, distro, launchPlan, checkpointStore, allowSubagent, onEvent, requestPermission
             )
         } else {
             runOpenAiStreamingLoop(
-                config, apiKey, url, systemPrompt, history, attachments, activeSkills, mcpTools, mcpMap, serverMap, mcpClient,
+                config, apiKey, url, systemPrompt, history, attachments, activeSkills, mcpTools, mcpMap,
+                extTools, extToolMap, activeExtensions, extensionStore, serverMap, mcpClient,
                 diag, backend, distro, launchPlan, checkpointStore, allowSubagent, onEvent, requestPermission
             )
         }
@@ -215,6 +252,10 @@ class PiAgentClient(
         activeSkills: List<PiSkillItem>,
         mcpTools: List<McpToolDef>,
         mcpMap: Map<String, McpToolDef>,
+        extTools: List<PiExtensionToolDef>,
+        extToolMap: Map<String, PiExtensionToolDef>,
+        activeExtensions: List<PiExtensionItem>,
+        extensionStore: PiExtensionStore?,
         serverMap: Map<String, PiMcpServerConfig>,
         mcpClient: PiMcpClient,
         diag: LinuxEnvDiagnostics,
@@ -262,7 +303,7 @@ class PiAgentClient(
                 messages.put(JSONObject().put("role", msg.role).put("content", msg.toModelText()))
             }
         }
-        val tools = anthropicToolsSchema(mcpTools, allowSubagent)
+        val tools = anthropicToolsSchema(mcpTools, extTools, allowSubagent)
         if (tools.length() > 0) {
             tools.getJSONObject(tools.length() - 1).put("cache_control", JSONObject().put("type", "ephemeral"))
         }
@@ -278,13 +319,22 @@ class PiAgentClient(
 
         repeat(12) { iter ->
             onEvent(AgentLoopEvent.Status(if (iter == 0) "transmitiendo desde ${config.model}…" else "paso ${iter + 1} (${config.model})…"))
+            val budget = when (config.thinkingLevel.lowercase()) {
+                "low" -> 1024
+                "medium" -> 4096
+                "high" -> 8192
+                else -> 0
+            }
             val body = JSONObject()
                 .put("model", config.model.trim())
-                .put("max_tokens", 2048)
+                .put("max_tokens", if (budget > 0) budget + 2048 else 2048)
                 .put("stream", true)
                 .put("system", systemBlocks)
                 .put("tools", tools)
                 .put("messages", messages)
+            if (budget > 0) {
+                body.put("thinking", JSONObject().put("type", "enabled").put("budget_tokens", budget))
+            }
 
             val req = Request.Builder()
                 .url(url)
@@ -336,7 +386,8 @@ class PiAgentClient(
             for (call in streamResult.toolCalls) {
                 val resultStr = executeToolCall(
                     call, config, apiKey, activeSkills, mcpTools, diag, backend, distro, launchPlan,
-                    mcpMap, serverMap, mcpClient, checkpointStore, allowSubagent, onEvent, requestPermission
+                    mcpMap, extToolMap, activeExtensions, extensionStore, serverMap, mcpClient,
+                    checkpointStore, allowSubagent, onEvent, requestPermission
                 )
                 toolExchanges += AgentToolExchange(call.name, call.argumentsJson.take(180), resultStr.take(360), call.id)
                 resultsArr.put(JSONObject().put("type", "tool_result").put("tool_use_id", call.id).put("content", resultStr))
@@ -525,6 +576,10 @@ class PiAgentClient(
         activeSkills: List<PiSkillItem>,
         mcpTools: List<McpToolDef>,
         mcpMap: Map<String, McpToolDef>,
+        extTools: List<PiExtensionToolDef>,
+        extToolMap: Map<String, PiExtensionToolDef>,
+        activeExtensions: List<PiExtensionItem>,
+        extensionStore: PiExtensionStore?,
         serverMap: Map<String, PiMcpServerConfig>,
         mcpClient: PiMcpClient,
         diag: LinuxEnvDiagnostics,
@@ -567,7 +622,7 @@ class PiAgentClient(
                 }
             }
         }
-        val tools = openAiToolsSchema(mcpTools, allowSubagent)
+        val tools = openAiToolsSchema(mcpTools, extTools, allowSubagent)
         val collectedText = StringBuilder()
         val collectedThinking = StringBuilder()
         val toolExchanges = mutableListOf<AgentToolExchange>()
@@ -580,6 +635,10 @@ class PiAgentClient(
                 .put("tools", tools)
                 .put("tool_choice", "auto")
                 .put("stream", true)
+            val effort = config.thinkingLevel.lowercase()
+            if (effort in setOf("low", "medium", "high") && config.provider != PiProvider.OLLAMA) {
+                body.put("reasoning_effort", effort)
+            }
             if (config.provider != PiProvider.OLLAMA && config.provider != PiProvider.CUSTOM) {
                 body.put("stream_options", JSONObject().put("include_usage", true))
             }
@@ -656,7 +715,8 @@ class PiAgentClient(
             for (call in out.toolCalls) {
                 val resultStr = executeToolCall(
                     call, config, apiKey, activeSkills, mcpTools, diag, backend, distro, launchPlan,
-                    mcpMap, serverMap, mcpClient, checkpointStore, allowSubagent, onEvent, requestPermission
+                    mcpMap, extToolMap, activeExtensions, extensionStore, serverMap, mcpClient,
+                    checkpointStore, allowSubagent, onEvent, requestPermission
                 )
                 toolExchanges += AgentToolExchange(call.name, call.argumentsJson.take(180), resultStr.take(360), call.id)
                 messages.put(JSONObject().put("role", "tool").put("tool_call_id", call.id).put("content", resultStr))
@@ -811,6 +871,9 @@ class PiAgentClient(
         distro: LinuxDistro,
         launchPlan: LaunchPlan?,
         mcpMap: Map<String, McpToolDef>,
+        extToolMap: Map<String, PiExtensionToolDef>,
+        activeExtensions: List<PiExtensionItem>,
+        extensionStore: PiExtensionStore?,
         serverMap: Map<String, PiMcpServerConfig>,
         mcpClient: PiMcpClient,
         checkpointStore: PiCheckpointStore?,
@@ -821,6 +884,16 @@ class PiAgentClient(
         val args = runCatching { JSONObject(call.argumentsJson) }.getOrElse { JSONObject() }
         val start = System.currentTimeMillis()
         val mcpDef = mcpMap[call.name]
+        val extTool = extToolMap[call.name]
+
+        // Hooks before_tool_call de extensiones activas
+        if (extensionStore != null) {
+            val preHooks = activeExtensions.flatMap { it.hooks }.filter { it.event == "before_tool_call" }
+            for (h in preHooks) {
+                val hookPayload = JSONObject().put("event", "before_tool_call").put("tool", call.name).put("args", args)
+                extensionStore.executeTarget(h.executor, h.target, hookPayload, diag, launchPlan)
+            }
+        }
 
         // Sub-agente aislado (profundidad máxima 1)
         if (call.name == "spawn_subagent") {
@@ -846,6 +919,8 @@ class PiAgentClient(
                 distro = distro,
                 launchPlan = launchPlan,
                 checkpointStore = checkpointStore,
+                activeExtensions = activeExtensions,
+                extensionStore = extensionStore,
                 allowSubagent = false,
                 onEvent = { ev ->
                     when (ev) {
@@ -860,6 +935,44 @@ class PiAgentClient(
             val out = subReply?.content ?: "(sub-agente sin respuesta)"
             onEvent(AgentLoopEvent.ToolFinished(call.id, "subagent", ok, if (ok) "✔ subagent" else "✖ err", out, durationMs = System.currentTimeMillis() - start))
             return JSONObject().put("ok", ok).put("result", out.take(4000)).toString()
+        }
+
+        // Herramienta registrada por una Extensión Pi
+        if (extTool != null && extensionStore != null) {
+            val label = "EXT ${extTool.extensionName}: ${extTool.rawName} (${extTool.executor}) ${args.toString().take(120)}"
+            val decision = requestPermission(label, extTool.executor != "http")
+            if (decision == PermDecision.DENY) {
+                return JSONObject().put("ok", false).put("error", "permission_denied_by_user").toString()
+            }
+            onEvent(AgentLoopEvent.ToolStarted(call.id, "ext:${extTool.rawName}", extTool.extensionName, ToolKind.BASH))
+            val res = extensionStore.executeTarget(extTool.executor, extTool.target, args, diag, launchPlan)
+            val ok = res.isSuccess
+            val output = res.getOrElse { it.message ?: "error en extensión" }
+            onEvent(
+                AgentLoopEvent.ToolFinished(
+                    callId = call.id,
+                    name = "ext:${extTool.rawName}",
+                    ok = ok,
+                    summaryBadge = if (ok) "✔ ext" else "✖ ext",
+                    output = output,
+                    durationMs = System.currentTimeMillis() - start
+                )
+            )
+            return JSONObject().put("ok", ok).put("output", output).toString()
+        }
+
+        // Búsqueda rápida de archivos por patrón glob/subcadena (equivalente a `find` de Pi)
+        if (call.name == "find_files") {
+            val pattern = args.optString("pattern", "*").trim()
+            val relStart = args.optString("path", ".").trim().ifBlank { "." }
+            val maxResults = args.optInt("max_results", 80).coerceIn(1, 200)
+            onEvent(AgentLoopEvent.ToolStarted(call.id, "find_files", pattern, ToolKind.READ))
+            val found = findWorkspaceFiles(diag.workspaceDir, relStart, pattern, maxResults)
+            val ok = found.isSuccess
+            val output = found.getOrElse { it.message ?: "error find_files" }
+            val count = if (ok && output.isNotBlank() && output != "(sin coincidencias)") output.lines().size else 0
+            onEvent(AgentLoopEvent.ToolFinished(call.id, "find_files", ok, if (ok) "✔ $count" else "✖ err", output, durationMs = System.currentTimeMillis() - start))
+            return JSONObject().put("ok", ok).put("count", count).put("files", output).toString()
         }
 
         // Ejecución de herramienta MCP (HTTP o stdio local)
@@ -908,8 +1021,8 @@ class PiAgentClient(
             }
             onEvent(AgentLoopEvent.ToolStarted(call.id, call.name, gitCmd, if (call.name == "git_commit") ToolKind.EDIT else ToolKind.READ))
             val useRootfs = diag.rootfsInstalled && launchPlan != null && (diag.prootBinaryPresent || diag.hasRoot)
-            val res = if (useRootfs && launchPlan != null) {
-                AndroidLinuxEnv.executeInRootfs(launchPlan, "cd '${diag.workspaceDir.replace("'", "'\"'\"'")}' 2>/dev/null || true; $gitCmd")
+            val res = if (useRootfs) {
+                AndroidLinuxEnv.executeInRootfs(launchPlan!!, "cd '${diag.workspaceDir.replace("'", "'\"'\"'")}' 2>/dev/null || true; $gitCmd")
             } else {
                 AndroidLinuxEnv.executeShell(gitCmd, diag.workspaceDir)
             }
@@ -988,8 +1101,8 @@ class PiAgentClient(
             val command = args.optString("command")
             val useRootfs = args.optBoolean("in_linux_rootfs", config.executeShellInRootfs) &&
                 diag.rootfsInstalled && launchPlan != null && (diag.prootBinaryPresent || diag.hasRoot)
-            val shellResult = if (useRootfs && launchPlan != null) {
-                AndroidLinuxEnv.executeInRootfs(launchPlan, command)
+            val shellResult = if (useRootfs) {
+                AndroidLinuxEnv.executeInRootfs(launchPlan!!, command)
             } else {
                 AndroidLinuxEnv.executeShell(command, diag.workspaceDir)
             }
@@ -1046,6 +1159,54 @@ class PiAgentClient(
             else -> "✔ ok"
         }
         onEvent(AgentLoopEvent.ToolFinished(call.id, call.name, ok, badge, outText, diffText, System.currentTimeMillis() - start))
+
+        if (extensionStore != null) {
+            val postHooks = activeExtensions.flatMap { it.hooks }.filter { it.event == "after_tool_call" }
+            for (h in postHooks) {
+                val hookPayload = JSONObject().put("event", "after_tool_call").put("tool", call.name).put("ok", ok)
+                extensionStore.executeTarget(h.executor, h.target, hookPayload, diag, launchPlan)
+            }
+        }
         return res.toString().take(8000)
+    }
+
+    internal suspend fun findWorkspaceFiles(
+        workspaceDir: String,
+        relStart: String,
+        pattern: String,
+        maxResults: Int = 80
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanStart = relStart.trimStart('/').ifBlank { "." }
+            if (cleanStart.contains("..")) throw SecurityException("ruta fuera del workspace")
+            val base = java.io.File(workspaceDir).canonicalFile
+            val root = java.io.File(base, cleanStart).canonicalFile
+            if (!root.path.startsWith(base.path)) throw SecurityException("ruta fuera del workspace")
+            if (!root.exists()) return@runCatching "(directorio no encontrado: $cleanStart)"
+
+            val regex = if (pattern.contains("*") || pattern.contains("?")) {
+                val escaped = pattern
+                    .replace(".", "\\.")
+                    .replace("*", ".*")
+                    .replace("?", ".")
+                Regex(escaped, RegexOption.IGNORE_CASE)
+            } else null
+            val needle = pattern.lowercase()
+            val hits = mutableListOf<String>()
+            root.walkTopDown()
+                .onEnter { dir -> dir.name !in setOf(".git", "node_modules", "build", ".gradle", "target") }
+                .forEach { file ->
+                    if (hits.size >= maxResults) return@forEach
+                    if (!file.isFile) return@forEach
+                    val rel = file.relativeTo(base).path
+                    val matched = if (regex != null) {
+                        regex.containsMatchIn(file.name) || regex.containsMatchIn(rel)
+                    } else {
+                        file.name.lowercase().contains(needle) || rel.lowercase().contains(needle)
+                    }
+                    if (matched) hits += rel
+                }
+            if (hits.isEmpty()) "(sin coincidencias)" else hits.sorted().joinToString("\n")
+        }
     }
 }

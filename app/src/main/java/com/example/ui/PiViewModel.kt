@@ -25,6 +25,8 @@ import com.example.engine.PiAttachmentUtils
 import com.example.engine.PiBackgroundService
 import com.example.engine.PiCheckpointStore
 import com.example.engine.PiExportUtils
+import com.example.engine.PiExtensionItem
+import com.example.engine.PiExtensionStore
 import com.example.engine.PiFxSettings
 import com.example.engine.PiKeyStore
 import com.example.engine.PiMcpClient
@@ -40,6 +42,7 @@ import com.example.engine.PiSoundSynth
 import com.example.engine.PiTab
 import com.example.engine.PiThemeId
 import com.example.engine.PiUiState
+import com.example.engine.SlashCommand
 import com.example.engine.PtyMode
 import com.example.engine.PtySessionController
 import com.example.engine.PtyUiState
@@ -81,6 +84,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     private val keyStore = PiKeyStore(application)
     private val sessionStore = PiSessionStore(application)
     private val skillsStore = PiSkillsStore(application)
+    private val extensionStore = PiExtensionStore(application)
     private val checkpointStore = PiCheckpointStore(application)
     private val mcpClient = PiMcpClient(application, keyStore)
     private val agentClient = PiAgentClient()
@@ -121,6 +125,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         val savedKeyReady = !savedProvider.provider.requiresKey || keyStore.hasKey(savedProvider.provider.key)
         val savedServers = mcpClient.loadServers()
         val savedSkills = skillsStore.loadSkills()
+        val savedExtensions = extensionStore.loadExtensions()
         PiSoundSynth.enabled = savedFx.sound
 
         val diag = AndroidLinuxEnv.inspect(application, savedDistro)
@@ -159,6 +164,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                 activeSessionId = activeSessionId,
                 savedSessions = sessionStore.listSessions(),
                 mcpServers = savedServers,
+                extensions = savedExtensions,
                 skills = savedSkills,
                 alwaysAllowedCommands = savedAlwaysAllowed,
                 tokIn = loadedSession?.tokIn ?: 0,
@@ -255,8 +261,13 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         if (open) PiSoundSynth.tick()
     }
 
-    fun setMcpDialogOpen(open: Boolean) {
-        _state.update { it.copy(mcpDialogOpen = open) }
+    fun setMcpDialogOpen(open: Boolean, initialTab: Int = 0) {
+        _state.update {
+            it.copy(
+                mcpDialogOpen = open,
+                mcpDialogInitialTab = if (open) initialTab.coerceIn(0, 2) else it.mcpDialogInitialTab
+            )
+        }
         if (open) PiSoundSynth.tick()
     }
 
@@ -586,6 +597,78 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteSkill(id: String) {
         _state.update { it.copy(skills = skillsStore.deleteSkill(id)) }
         showToast("skill eliminada", "⌫")
+    }
+
+    // ---------------------------------------------------------
+    // Extensiones Pi (manifiestos JSON, scripts PRoot/sh, webhooks)
+    // ---------------------------------------------------------
+
+    fun importExtensionFromUri(uri: Uri) {
+        val ctx = getApplication<Application>()
+        val name = runCatching {
+            ctx.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull() ?: uri.lastPathSegment?.substringAfterLast('/') ?: "extension.json"
+
+        viewModelScope.launch {
+            val res = extensionStore.importFromUri(uri, name)
+            if (res.isSuccess) {
+                val item = res.getOrThrow()
+                _state.update { it.copy(extensions = extensionStore.loadExtensions()) }
+                PiSoundSynth.chime()
+                showToast("extensión cargada: ${item.name}", "✔")
+            } else {
+                PiSoundSynth.err()
+                showToast(res.exceptionOrNull()?.message ?: "error importando extensión", "✖", isError = true)
+            }
+        }
+    }
+
+    fun addQuickExtension(
+        name: String,
+        description: String,
+        slashCmd: String,
+        actionType: String,
+        payload: String,
+        systemPrompt: String
+    ) {
+        val next = extensionStore.addQuickExtension(name, description, slashCmd, actionType, payload, systemPrompt)
+        _state.update { it.copy(extensions = next) }
+        PiSoundSynth.ok()
+        showToast("extensión guardada: $name", "✔")
+    }
+
+    fun installSampleExtension() {
+        val obj = JSONObject(PiExtensionStore.SAMPLE_MANIFEST_JSON)
+        val item = extensionStore.parseExtensionJson(obj, defaultSource = "local") ?: return
+        val next = extensionStore.addOrReplaceExtension(item)
+        _state.update { it.copy(extensions = next) }
+        PiSoundSynth.chime()
+        showToast("ejemplo instalado: ${item.name} (/audit)", "✔")
+    }
+
+    fun toggleExtension(id: String, enabled: Boolean) {
+        _state.update { it.copy(extensions = extensionStore.toggleExtension(id, enabled)) }
+        PiSoundSynth.tick()
+    }
+
+    fun deleteExtension(id: String) {
+        _state.update { it.copy(extensions = extensionStore.deleteExtension(id)) }
+        showToast("extensión eliminada", "⌫")
+    }
+
+    fun reloadExtensionsAndContext() {
+        val diag = AndroidLinuxEnv.inspect(getApplication(), _state.value.distro)
+        rebuildLaunchPlan(diag = diag)
+        val (exts, wsCount) = extensionStore.scanWorkspaceExtensions(diag.workspaceDir)
+        val skills = skillsStore.loadSkills()
+        _state.update { it.copy(extensions = exts, skills = skills) }
+        refreshMcpTools(silent = true)
+        PiSoundSynth.ok()
+        val msg = "recargado: ${exts.count { it.enabled }} extensiones ($wsCount en .pi/extensions), ${skills.count { it.enabled }} skills, ${_state.value.mcpTools.size} MCP tools"
+        appendEntry(TermEntry.SysMsg(uid(), msg))
+        showToast(msg, "↻")
     }
 
     // ---------------------------------------------------------
@@ -1185,6 +1268,16 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         }
         persistCurrentSession()
         PiSoundSynth.ok()
+        val diag = _state.value.envDiagnostics
+        val compactHooks = _state.value.extensions.filter { it.enabled }.flatMap { it.hooks }.filter { it.event == "on_compact" }
+        if (diag != null && compactHooks.isNotEmpty()) {
+            viewModelScope.launch {
+                val payload = JSONObject().put("event", "on_compact").put("before_tokens", before).put("after_tokens", after)
+                compactHooks.forEach { h ->
+                    extensionStore.executeTarget(h.executor, h.target, payload, diag, _state.value.launchPlan)
+                }
+            }
+        }
         showToast(
             if (auto) "auto-compactado al ≥85% ctx ($before → $after tok)"
             else "contexto compactado ($before → $after tok)",
@@ -1197,20 +1290,188 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         val cmd = parts[0].lowercase()
         val arg = parts.drop(1).joinToString(" ")
 
+        // Comandos personalizados de extensiones Pi activas primero
+        val matchedExtCmd = _state.value.extensions
+            .filter { it.enabled }
+            .firstNotNullOfOrNull { ext ->
+                ext.commands.firstOrNull { it.cmd.equals(cmd, ignoreCase = true) }?.let { ext to it }
+            }
+        if (matchedExtCmd != null) {
+            val (ext, extCmd) = matchedExtCmd
+            when (extCmd.actionType.lowercase()) {
+                "prompt" -> {
+                    val fullPrompt = if (arg.isBlank()) extCmd.payload else "${extCmd.payload}\n$arg"
+                    handleRealAgentTurn(fullPrompt, emptyList())
+                }
+                "shell", "script" -> {
+                    val diag = _state.value.envDiagnostics ?: return
+                    val cmdLabel = if (extCmd.actionType.equals("script", true)) "script ${ext.name} $arg" else extCmd.payload.replace("{{input}}", arg)
+                    val verdict = awaitPermission(cmdLabel, isRealShell = true)
+                    if (verdict == PermDecision.DENY) {
+                        appendEntry(TermEntry.SysMsg(uid(), "extensión ${ext.name} cancelada por el usuario"))
+                        return
+                    }
+                    val toolId = uid()
+                    appendEntry(TermEntry.ToolBlock(toolId, ToolKind.BASH, "⚡", ext.name, extCmd.cmd, "running", BadgeKind.RUN, rawOutput = "ejecutando extensión…", isOpen = true))
+                    val start = System.currentTimeMillis()
+                    val payload = JSONObject().put("command", extCmd.cmd).put("input", arg).put("workspace", diag.workspaceDir)
+                    val res = extensionStore.executeTarget(extCmd.actionType, extCmd.payload, payload, diag, _state.value.launchPlan)
+                    val ok = res.isSuccess
+                    val out = res.getOrElse { it.message ?: "error" }
+                    updateToolBlock(toolId, ok, if (ok) "✔ ext" else "✖ error", out, "", System.currentTimeMillis() - start)
+                    if (ok) PiSoundSynth.chime() else PiSoundSynth.err()
+                }
+                "http" -> {
+                    val diag = _state.value.envDiagnostics ?: return
+                    val toolId = uid()
+                    appendEntry(TermEntry.ToolBlock(toolId, ToolKind.READ, "⚡", ext.name, extCmd.cmd, "running", BadgeKind.RUN, rawOutput = "llamando webhook…", isOpen = true))
+                    val start = System.currentTimeMillis()
+                    val payload = JSONObject().put("command", extCmd.cmd).put("input", arg)
+                    val res = extensionStore.executeTarget("http", extCmd.payload, payload, diag, _state.value.launchPlan)
+                    val ok = res.isSuccess
+                    val out = res.getOrElse { it.message ?: "error" }
+                    updateToolBlock(toolId, ok, if (ok) "✔ http" else "✖ error", out, "", System.currentTimeMillis() - start)
+                }
+                else -> appendEntry(TermEntry.SysMsg(uid(), "tipo de acción no soportado: ${extCmd.actionType}", isError = true))
+            }
+            return
+        }
+
         when (cmd) {
             "/help" -> {
-                appendEntry(TermEntry.HelpCard(id = uid(), commands = PI_COMMANDS))
+                val extCmds = _state.value.extensions.filter { it.enabled }.flatMap { ext ->
+                    ext.commands.map { c -> SlashCommand(c.cmd, "[${ext.name}] ${c.description}", c.actionType == "prompt") }
+                }
+                appendEntry(TermEntry.HelpCard(id = uid(), commands = PI_COMMANDS + extCmds))
                 PiSoundSynth.ok()
             }
-            "/provider" -> setProviderDialogOpen(true)
-            "/sessions" -> setSessionsDialogOpen(true)
-            "/mcp" -> setMcpDialogOpen(true)
+            "/new" -> createNewSession()
+            "/resume", "/sessions" -> setSessionsDialogOpen(true)
+            "/name" -> {
+                if (arg.isBlank()) {
+                    val cur = _state.value.savedSessions.firstOrNull { it.id == _state.value.activeSessionId }?.title ?: "sin título"
+                    appendEntry(TermEntry.SysMsg(uid(), "sesión actual: «$cur» — uso: /name <título>"))
+                } else {
+                    renameSession(_state.value.activeSessionId, arg)
+                    appendEntry(TermEntry.SysMsg(uid(), "sesión renombrada a «$arg»"))
+                }
+            }
+            "/model" -> {
+                if (arg.isBlank()) {
+                    val list = PI_MODELS.joinToString(" · ")
+                    appendEntry(TermEntry.SysMsg(uid(), "modelo actual: ${_state.value.activeModel} | presets: $list — uso: /model <id>"))
+                } else {
+                    val updated = _state.value.providerConfig.copy(model = arg.trim())
+                    keyStore.saveProviderConfig(updated)
+                    val idx = PI_MODELS.indexOf(arg.trim()).takeIf { it >= 0 } ?: _state.value.modelIndex
+                    _state.update { it.copy(providerConfig = updated, modelIndex = idx) }
+                    PiSoundSynth.ok()
+                    appendEntry(TermEntry.SysMsg(uid(), "modelo activo: ${arg.trim()}"))
+                    showToast("modelo: ${arg.trim()}", "◉")
+                }
+            }
+            "/thinking" -> {
+                val valid = listOf("off", "low", "medium", "high")
+                val norm = arg.lowercase().trim()
+                if (norm.isBlank()) {
+                    appendEntry(TermEntry.SysMsg(uid(), "razonamiento actual: ${_state.value.providerConfig.thinkingLevel} — uso: /thinking off|low|medium|high"))
+                } else if (norm !in valid) {
+                    appendEntry(TermEntry.SysMsg(uid(), "nivel inválido: $norm — usa: off | low | medium | high", isError = true))
+                } else {
+                    val updated = _state.value.providerConfig.copy(thinkingLevel = norm)
+                    keyStore.saveProviderConfig(updated)
+                    _state.update { it.copy(providerConfig = updated) }
+                    PiSoundSynth.ok()
+                    appendEntry(TermEntry.SysMsg(uid(), "razonamiento configurado en: $norm"))
+                    showToast("thinking: $norm", "◉")
+                }
+            }
+            "/provider", "/settings" -> setProviderDialogOpen(true)
+            "/tree" -> {
+                val st = _state.value
+                val turns = st.entries.filter { it is TermEntry.UserMsg || it is TermEntry.AgentMsg }
+                val body = buildString {
+                    appendLine("sesión activa: ${st.activeSessionId} · ${st.savedSessions.size} guardadas")
+                    appendLine("────────────────────────────────")
+                    if (turns.isEmpty()) {
+                        appendLine("(sin turnos en esta sesión todavía)")
+                    } else {
+                        turns.forEachIndexed { idx, e ->
+                            when (e) {
+                                is TermEntry.UserMsg -> appendLine("├─ [$idx] ❯ ${e.text.replace('\n', ' ').take(64)}")
+                                is TermEntry.AgentMsg -> appendLine("│  └─ [$idx] π ${e.markdown.replace('\n', ' ').take(64)}")
+                                else -> Unit
+                            }
+                        }
+                    }
+                    appendLine()
+                    append("usa /fork para bifurcar desde el último turno o pulsa ✎ en un mensaje.")
+                }
+                appendEntry(TermEntry.ToolBlock(uid(), ToolKind.READ, "⑂", "tree", "${turns.size} nodos", "✔ ok", BadgeKind.OK, "0.01s", rawOutput = body.trimEnd(), copyPayload = body.trimEnd(), isOpen = true))
+                PiSoundSynth.ok()
+            }
+            "/fork" -> {
+                val target = _state.value.entries.lastOrNull { it is TermEntry.AgentMsg || it is TermEntry.UserMsg }
+                if (target != null) forkSessionFromEntry(target.id)
+                else appendEntry(TermEntry.SysMsg(uid(), "no hay mensajes todavía para bifurcar", isError = true))
+            }
+            "/copy" -> {
+                val last = _state.value.entries.filterIsInstance<TermEntry.AgentMsg>().lastOrNull()
+                if (last != null && last.markdown.isNotBlank()) copyToClipboard("última respuesta", last.markdown)
+                else appendEntry(TermEntry.SysMsg(uid(), "no hay respuesta del asistente que copiar", isError = true))
+            }
+            "/export" -> {
+                val id = _state.value.activeSessionId
+                if (arg.equals("json", ignoreCase = true)) {
+                    val loaded = sessionStore.loadSession(id)
+                    val arr = JSONArray()
+                    loaded?.messages?.forEach { m -> arr.put(JSONObject().put("role", m.role).put("content", m.content)) }
+                    val json = JSONObject().put("session_id", id).put("model", _state.value.activeModel).put("messages", arr).toString(2)
+                    PiExportUtils.copyToClipboard(getApplication(), "pi-session.json", json)
+                    runCatching { PiExportUtils.shareText(getApplication(), "pi-session.json", json) }
+                    showToast("sesión exportada en JSON", "↓")
+                } else {
+                    exportSessionMarkdown(id)
+                }
+            }
+            "/share" -> {
+                exportSessionMarkdown(_state.value.activeSessionId)
+                appendEntry(TermEntry.SysMsg(uid(), "transcripción lista en Share Sheet local (sin subida a servidores externos)."))
+            }
+            "/extensions" -> setMcpDialogOpen(true, initialTab = 1)
+            "/mcp" -> setMcpDialogOpen(true, initialTab = 0)
+            "/skills" -> setMcpDialogOpen(true, initialTab = 2)
+            "/reload" -> reloadExtensionsAndContext()
             "/pty" -> {
                 selectTab(PiTab.PTY)
                 if (!ptyState.value.running) {
                     val mode = if (_state.value.envDiagnostics?.rootfsInstalled == true) PtyMode.PROOT_LINUX else PtyMode.ANDROID_SH
                     startPty(mode)
                 }
+            }
+            "/find" -> {
+                val diag = _state.value.envDiagnostics ?: return
+                val pattern = arg.ifBlank { "*" }
+                val res = agentClient.findWorkspaceFiles(diag.workspaceDir, ".", pattern)
+                val ok = res.isSuccess
+                val out = res.getOrElse { it.message ?: "error" }
+                appendEntry(TermEntry.ToolBlock(uid(), ToolKind.READ, "⌕", "find", pattern, if (ok) "✔ ok" else "✖ error", if (ok) BadgeKind.OK else BadgeKind.ERR, "0.01s", rawOutput = out, copyPayload = out, isOpen = true))
+            }
+            "/grep" -> {
+                if (arg.isBlank()) appendEntry(TermEntry.SysMsg(uid(), "uso: /grep <texto>", isError = true))
+                else runLocalWorkspaceTool(JSONObject().put("tool", "grep_search").put("query", arg), "grep", arg)
+            }
+            "/hotkeys" -> selectTab(PiTab.ATAJOS)
+            "/changelog" -> {
+                val notes = """
+                    Pi Terminal v0.9.4
+                    • UI compacta: barra superior corregida sin salto vertical en pantallas estrechas
+                    • Comandos Pi completos (/new, /resume, /name, /model, /thinking, /tree, /fork, /copy, /export, /share, /reload, /extensions, /find, /grep, /hotkeys, /changelog)
+                    • Extensiones Pi seguras (JSON manifest, scripts PRoot/sh/js/py, comandos /slash, tools LLM y hooks HTTP anti-SSRF)
+                    • Herramienta find_files añadida junto a read/write/edit/delete/move/list/grep/web_fetch/run_shell/git_*/subagent/MCP
+                    • Selector de razonamiento (/thinking off·low·medium·high) para Anthropic y OpenAI
+                """.trimIndent()
+                appendEntry(TermEntry.ToolBlock(uid(), ToolKind.READ, "ℹ", "changelog", "v0.9.4", "✔ ok", BadgeKind.OK, "0.00s", rawOutput = notes, copyPayload = notes, isOpen = true))
             }
             "/theme" -> {
                 val target = if (arg.isBlank()) null else PiThemeId.fromQuery(arg)
@@ -1236,8 +1497,8 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                     appendLine("libproot.so: ${diag.prootBinaryPresent} · libproot_loader.so: ${diag.loaderBinaryPresent}")
                     appendLine("Root: ${if (diag.hasRoot) "✔ ${diag.rootMethod}" else "✖ no detectado"}")
                     appendLine("Rootfs ${_state.value.distro.key}: ${if (diag.rootfsInstalled) "✔ instalado" else "pendiente"}")
-                    appendLine("Proveedor LLM: ${_state.value.providerConfig.provider.label} (${_state.value.activeModel} · ctx ${PiPricing.formatWindowLabel(spec.contextWindowTokens)})")
-                    appendLine("MCP tools: ${_state.value.mcpTools.size} · Skills activas: ${_state.value.skills.count { it.enabled }}")
+                    appendLine("Proveedor LLM: ${_state.value.providerConfig.provider.label} (${_state.value.activeModel} · think=${_state.value.providerConfig.thinkingLevel} · ctx ${PiPricing.formatWindowLabel(spec.contextWindowTokens)})")
+                    appendLine("MCP tools: ${_state.value.mcpTools.size} · Ext activas: ${_state.value.extensions.count { it.enabled }} · Skills: ${_state.value.skills.count { it.enabled }}")
                     appendLine("Workspace: ${diag.workspaceDir}")
                 }
                 appendEntry(TermEntry.ToolBlock(uid(), ToolKind.READ, "◫", "env", "diagnóstico real", "✔ ok", BadgeKind.OK, "0.01s", rawOutput = body.trimEnd(), copyPayload = body.trimEnd(), isOpen = true))
@@ -1311,6 +1572,10 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                 val arr = res.optJSONArray("entries") ?: JSONArray()
                 (0 until arr.length()).joinToString("\n") { arr.getString(it) }.ifBlank { "(workspace vacío)" }
             }
+            name == "grep" -> {
+                val arr = res.optJSONArray("hits") ?: JSONArray()
+                (0 until arr.length()).joinToString("\n") { arr.getString(it) }.ifBlank { "(sin coincidencias)" }
+            }
             else -> res.optString("content", res.toString())
         }
         appendEntry(TermEntry.ToolBlock(uid(), ToolKind.READ, "◫", name, detail, if (ok) "✔ ok" else "✖ error", if (ok) BadgeKind.OK else BadgeKind.ERR, "0.01s", rawOutput = out, copyPayload = out, isOpen = true))
@@ -1354,12 +1619,23 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         val streamEntryId = mutableMapOf<String, String>()
         val liveThinking = StringBuilder()
 
+        val activeExts = _state.value.extensions.filter { it.enabled }
+        val startHooks = activeExts.flatMap { it.hooks }.filter { it.event == "before_agent_start" }
+        if (startHooks.isNotEmpty()) {
+            val payload = JSONObject().put("event", "before_agent_start").put("prompt", userText).put("workspace", diag.workspaceDir)
+            startHooks.forEach { h ->
+                extensionStore.executeTarget(h.executor, h.target, payload, diag, _state.value.launchPlan)
+            }
+        }
+
         val reply = agentClient.runAgentTurn(
             config = cfg,
             apiKey = apiKey,
             history = conversationHistory.toList(),
             attachments = attachments,
             activeSkills = _state.value.skills.filter { it.enabled },
+            activeExtensions = activeExts,
+            extensionStore = extensionStore,
             mcpTools = _state.value.mcpTools,
             mcpServers = _state.value.mcpServers.filter { it.enabled },
             mcpClient = mcpClient,
@@ -1497,7 +1773,15 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         return listOf(
             PaletteAction("open_provider", "⚙", "Configurar proveedor / API key", "byok") { setProviderDialogOpen(true) },
             PaletteAction("open_sessions", "◫", "Sesiones & importar carpeta", "multi") { setSessionsDialogOpen(true) },
-            PaletteAction("open_mcp", "⚡", "MCP & Skills del agente", "tools") { setMcpDialogOpen(true) },
+            PaletteAction("open_mcp", "⚡", "Servidores MCP", "/mcp") { setMcpDialogOpen(true, initialTab = 0) },
+            PaletteAction("open_ext", "⚡", "Extensiones Pi", "/extensions") { setMcpDialogOpen(true, initialTab = 1) },
+            PaletteAction("reload_ext", "↻", "Recargar extensiones & skills", "/reload") { reloadExtensionsAndContext() },
+            PaletteAction("cmd_tree", "⑂", "Árbol de sesión & fork", "/tree") { submit("/tree") },
+            PaletteAction("cmd_thinking", "◉", "Ciclar razonamiento (/thinking)", _state.value.providerConfig.thinkingLevel) {
+                val lvls = listOf("off", "low", "medium", "high")
+                val next = lvls[(lvls.indexOf(_state.value.providerConfig.thinkingLevel) + 1) % lvls.size]
+                submit("/thinking $next")
+            },
             PaletteAction("open_pty", ">_", "Abrir Terminal VT100/xterm", "pty") { selectTab(PiTab.PTY) },
             PaletteAction("open_env", "◫", "Entorno Linux (proot/chroot/.zst)", "rootfs") { selectTab(PiTab.ENTORNO) }
         ) + themes + listOf(

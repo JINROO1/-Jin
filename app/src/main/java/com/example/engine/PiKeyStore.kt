@@ -82,6 +82,7 @@ class PiKeyStore(context: Context) {
             .putString("base_url_${config.provider.key}", config.baseUrl.trim())
             .putBoolean("agent_use_rootfs", config.executeShellInRootfs)
             .putString("system_prompt", config.customSystemPrompt)
+            .putString("thinking_level", config.thinkingLevel)
             .apply()
     }
 
@@ -94,12 +95,14 @@ class PiKeyStore(context: Context) {
             ?.takeIf { it.isNotBlank() } ?: provider.defaultBaseUrl
         val useRootfs = prefs.getBoolean("agent_use_rootfs", true)
         val systemPrompt = prefs.getString("system_prompt", "") ?: ""
+        val thinkingLevel = prefs.getString("thinking_level", "off") ?: "off"
         return PiProviderConfig(
             provider = provider,
             model = model,
             baseUrl = baseUrl,
             executeShellInRootfs = useRootfs,
-            customSystemPrompt = systemPrompt
+            customSystemPrompt = systemPrompt,
+            thinkingLevel = thinkingLevel
         )
     }
 }

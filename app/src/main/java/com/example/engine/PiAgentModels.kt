@@ -71,7 +71,8 @@ data class PiProviderConfig(
     val model: String = PiProvider.ANTHROPIC.defaultModel,
     val baseUrl: String = PiProvider.ANTHROPIC.defaultBaseUrl,
     val executeShellInRootfs: Boolean = true,
-    val customSystemPrompt: String = ""
+    val customSystemPrompt: String = "",
+    val thinkingLevel: String = "off" // "off" | "low" | "medium" | "high"
 )
 
 @Immutable
