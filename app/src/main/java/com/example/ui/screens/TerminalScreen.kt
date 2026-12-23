@@ -4,7 +4,9 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -47,6 +49,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -140,25 +143,108 @@ fun TerminalScreen(
     val density = LocalDensity.current
     val imeVisible = WindowInsets.ime.getBottom(density) > 0
 
-    val isNearBottom by remember {
-        derivedStateOf {
-            !listState.canScrollForward
-        }
-    }
+    var followAgent by remember { mutableStateOf(true) }
+    var isProgrammaticScroll by remember { mutableStateOf(false) }
+    val userDragging by listState.interactionSource.collectIsDraggedAsState()
+
     val canScrollToBottom by remember {
         derivedStateOf {
             listState.canScrollForward && state.entries.isNotEmpty()
         }
     }
 
-    LaunchedEffect(state.entries.size) {
+    suspend fun scrollToExactBottom(animate: Boolean) {
         val last = state.entries.lastIndex
-        if (last >= 0 && isNearBottom) {
-            try {
+        if (last < 0) return
+        isProgrammaticScroll = true
+        try {
+            if (animate) {
                 listState.animateScrollToItem(last)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Throwable) {
+            }
+            val layout = listState.layoutInfo
+            val lastVisible = layout.visibleItemsInfo.lastOrNull()
+            if (lastVisible != null && lastVisible.index == last) {
+                val delta = (lastVisible.offset + lastVisible.size) - layout.viewportEndOffset
+                if (delta > 0) {
+                    listState.scrollBy(delta.toFloat())
+                }
+            } else {
+                listState.scrollToItem(last, scrollOffset = 1_000_000)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+        } finally {
+            isProgrammaticScroll = false
+        }
+    }
+
+    // Al enviar un nuevo mensaje del usuario, volver a seguir al agente automáticamente
+    val lastEntryId = state.entries.lastOrNull()?.id
+    val lastEntryIsUser = state.entries.lastOrNull() is TermEntry.UserMsg
+    LaunchedEffect(lastEntryId, lastEntryIsUser) {
+        if (lastEntryIsUser) {
+            followAgent = true
+        }
+    }
+
+    // Si el usuario se desplaza hacia arriba deja de seguir; si vuelve abajo, retoma seguimiento
+    LaunchedEffect(listState) {
+        var prevIdx = listState.firstVisibleItemIndex
+        var prevOff = listState.firstVisibleItemScrollOffset
+        snapshotFlow {
+            Triple(
+                listState.firstVisibleItemIndex,
+                listState.firstVisibleItemScrollOffset,
+                listState.isScrollInProgress
+            )
+        }.collect { (idx, off, inProgress) ->
+            val scrolledUp = idx < prevIdx || (idx == prevIdx && off < prevOff)
+            if (!isProgrammaticScroll && (inProgress || userDragging)) {
+                if (scrolledUp) {
+                    followAgent = false
+                } else if (!listState.canScrollForward) {
+                    followAgent = true
+                }
+            }
+            prevIdx = idx
+            prevOff = off
+        }
+    }
+
+    // Seguir al agente en tiempo real cuando llegan nuevos mensajes o crece el contenido en streaming
+    val tailContentSize by remember(state.entries) {
+        derivedStateOf {
+            when (val last = state.entries.lastOrNull()) {
+                is TermEntry.AgentMsg -> last.markdown.length
+                is TermEntry.ThinkLine -> last.label.length
+                is TermEntry.ToolBlock -> last.rawOutput.length + if (last.isOpen) 1 else 0
+                else -> 0
+            }
+        }
+    }
+
+    LaunchedEffect(state.entries.size, tailContentSize, followAgent, userDragging) {
+        if (followAgent && !userDragging && state.entries.isNotEmpty()) {
+            scrollToExactBottom(animate = false)
+        }
+    }
+
+    LaunchedEffect(listState, followAgent, userDragging) {
+        if (!followAgent || userDragging) return@LaunchedEffect
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val lastIdx = info.totalItemsCount - 1
+            val lastVis = info.visibleItemsInfo.lastOrNull()
+            val bottomEdge = if (lastVis != null && lastVis.index == lastIdx) {
+                lastVis.offset + lastVis.size
+            } else {
+                -1
+            }
+            Triple(info.totalItemsCount, bottomEdge, info.viewportEndOffset)
+        }.collect { (total, bottomEdge, viewportEnd) ->
+            if (followAgent && !userDragging && total > 0 && (bottomEdge < 0 || bottomEdge > viewportEnd)) {
+                scrollToExactBottom(animate = false)
             }
         }
     }
@@ -166,14 +252,8 @@ fun TerminalScreen(
     LaunchedEffect(imeVisible) {
         if (imeVisible) {
             runCatching { inputBringIntoView.bringIntoView() }
-            val last = state.entries.lastIndex
-            if (last >= 0) {
-                try {
-                    listState.animateScrollToItem(last)
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (_: Throwable) {
-                }
+            if (followAgent && !userDragging) {
+                scrollToExactBottom(animate = true)
             }
         }
     }
@@ -366,9 +446,9 @@ fun TerminalScreen(
                                 .background(palette.surface.copy(alpha = 0.96f))
                                 .border(1.5.dp, palette.pri, RoundedCornerShape(99.dp))
                                 .clickable {
+                                    followAgent = true
                                     scope.launch {
-                                        val last = (state.entries.size - 1).coerceAtLeast(0)
-                                        listState.animateScrollToItem(last)
+                                        scrollToExactBottom(animate = true)
                                     }
                                 }
                                 .testTag("btn_scroll_to_bottom")
