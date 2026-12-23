@@ -289,17 +289,53 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun persistCurrentSession() {
         val st = _state.value
+        val msgSnapshot = synchronized(conversationHistory) { conversationHistory.toList() }
+        val entriesSnapshot = st.entries
+        val sessionId = st.activeSessionId
+        val projectId = st.activeProjectId
+        val tokIn = st.tokIn
+        val tokOut = st.tokOut
+        val costUsd = st.costUsd
+        viewModelScope.launch(Dispatchers.IO) {
+            persistSessionSnapshot(sessionId, projectId, msgSnapshot, entriesSnapshot, tokIn, tokOut, costUsd)
+        }
+    }
+
+    private suspend fun persistCurrentSessionAsync() {
+        val st = _state.value
+        val msgSnapshot = synchronized(conversationHistory) { conversationHistory.toList() }
+        val entriesSnapshot = st.entries
+        val sessionId = st.activeSessionId
+        val projectId = st.activeProjectId
+        val tokIn = st.tokIn
+        val tokOut = st.tokOut
+        val costUsd = st.costUsd
+        withContext(Dispatchers.IO) {
+            persistSessionSnapshot(sessionId, projectId, msgSnapshot, entriesSnapshot, tokIn, tokOut, costUsd)
+        }
+    }
+
+    private fun persistSessionSnapshot(
+        sessionId: String,
+        projectId: String,
+        messages: List<AgentConversationMessage>,
+        entries: List<TermEntry>,
+        tokIn: Int,
+        tokOut: Int,
+        costUsd: Double
+    ) {
         sessionStore.saveSession(
-            id = st.activeSessionId,
-            messages = conversationHistory,
-            entries = st.entries,
-            tokIn = st.tokIn,
-            tokOut = st.tokOut,
-            costUsd = st.costUsd,
-            projectId = st.activeProjectId
+            id = sessionId,
+            messages = messages,
+            entries = entries,
+            tokIn = tokIn,
+            tokOut = tokOut,
+            costUsd = costUsd,
+            projectId = projectId
         )
-        projectStore.setProjectLastSessionId(st.activeProjectId, st.activeSessionId)
-        _state.update { it.copy(savedSessions = sessionStore.listSessions()) }
+        projectStore.setProjectLastSessionId(projectId, sessionId)
+        val refreshed = sessionStore.listSessions()
+        _state.update { it.copy(savedSessions = refreshed) }
     }
 
     // ---------------------------------------------------------
@@ -354,7 +390,17 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         val prevState = _state.value
         val switchedProject = project.id != prevState.activeProjectId
         if (persistOutgoing && switchedProject && (conversationHistory.isNotEmpty() || prevState.entries.size > 1)) {
-            persistCurrentSession()
+            val outMsgSnap = synchronized(conversationHistory) { conversationHistory.toList() }
+            sessionStore.saveSession(
+                id = prevState.activeSessionId,
+                messages = outMsgSnap,
+                entries = prevState.entries,
+                tokIn = prevState.tokIn,
+                tokOut = prevState.tokOut,
+                costUsd = prevState.costUsd,
+                projectId = prevState.activeProjectId
+            )
+            projectStore.setProjectLastSessionId(prevState.activeProjectId, prevState.activeSessionId)
         }
 
         val diag = AndroidLinuxEnv.inspect(getApplication(), prevState.distro, project.path)
@@ -2650,8 +2696,10 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             appendEntry(TermEntry.ThinkLine(id = thinkId, label = "conectando (SSE) con ${cfg.provider.label}…", done = false))
         }
 
-        conversationHistory.add(AgentConversationMessage("user", userText))
-        withContext(Dispatchers.IO) { persistCurrentSession() }
+        synchronized(conversationHistory) {
+            conversationHistory.add(AgentConversationMessage("user", userText))
+        }
+        persistCurrentSessionAsync()
         PiBackgroundService.updateStatus(getApplication(), "Agente Pi (${_state.value.activeModel})…")
 
         updateThink(thinkId, "conectando (SSE) con ${cfg.model}…", false)
@@ -2659,6 +2707,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         val streamEntryId = mutableMapOf<String, String>()
         var todoCardId: String? = null
         val liveThinking = StringBuilder()
+        var lastThinkUiMs = 0L
 
         val activeExts = _state.value.extensions.filter { it.enabled }
         val startHooks = activeExts.flatMap { it.hooks }.filter { it.event == "before_agent_start" }
@@ -2669,11 +2718,13 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        val activeProject = _state.value.activeProject ?: projectStore.getActiveProject()
+        val activeProject = _state.value.activeProject
+            ?: withContext(Dispatchers.IO) { projectStore.getActiveProject() }
+        val historySnapshot = synchronized(conversationHistory) { conversationHistory.toList() }
         val reply = agentClient.runAgentTurn(
             config = cfg,
             apiKey = apiKey,
-            history = conversationHistory.toList(),
+            history = historySnapshot,
             attachments = attachments,
             activeSkills = _state.value.skills.filter { it.enabled },
             activeExtensions = activeExts,
@@ -2692,9 +2743,18 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                 when (ev) {
                     is AgentLoopEvent.Status -> updateThink(thinkId, ev.label, false)
                     is AgentLoopEvent.ThinkingDelta -> {
-                        liveThinking.append(ev.text)
-                        val snippet = liveThinking.toString().replace('\n', ' ').trim().takeLast(90)
-                        if (snippet.isNotEmpty()) updateThink(thinkId, "pensando: $snippet", false)
+                        if (ev.text.isNotEmpty()) {
+                            liveThinking.append(ev.text)
+                            if (liveThinking.length > 240) {
+                                liveThinking.delete(0, liveThinking.length - 240)
+                            }
+                            val now = System.currentTimeMillis()
+                            if (now - lastThinkUiMs >= 100L) {
+                                lastThinkUiMs = now
+                                val snippet = liveThinking.toString().replace('\n', ' ').trim().takeLast(90)
+                                if (snippet.isNotEmpty()) updateThink(thinkId, "pensando: $snippet", false)
+                            }
+                        }
                     }
                     is AgentLoopEvent.ToolStarted -> {
                         val entryId = uid()
@@ -2768,9 +2828,11 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
 
         updateThink(thinkId, "${cfg.provider.label} · ${cfg.model}", true)
         if (reply != null) {
-            conversationHistory.add(reply)
+            synchronized(conversationHistory) {
+                conversationHistory.add(reply)
+            }
             _state.update { it.copy(exchanges = it.exchanges + 1) }
-            persistCurrentSession()
+            persistCurrentSessionAsync()
             PiSoundSynth.ok()
         }
     }

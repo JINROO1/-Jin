@@ -636,6 +636,8 @@ class PiAgentClient(
                 var inTok = 0
                 var outTok = 0
                 var lastEmit = 0L
+                var lastThinkEmit = 0L
+                val pendingThink = StringBuilder()
 
                 while (!source.exhausted()) {
                     val line = source.readUtf8Line() ?: break
@@ -675,9 +677,19 @@ class PiAgentClient(
                                 "thinking_delta" -> {
                                     val chunk = delta.optString("thinking")
                                     if (chunk.isNotEmpty()) {
-                                        thinkingByIdx.getOrPut(idx) { StringBuilder() }.append(chunk)
-                                        thinkingBuf.append(chunk)
-                                        onEvent(AgentLoopEvent.ThinkingDelta(chunk))
+                                        val byIdx = thinkingByIdx.getOrPut(idx) { StringBuilder() }
+                                        if (byIdx.length < 16_000) byIdx.append(chunk)
+                                        if (thinkingBuf.length < 16_000) thinkingBuf.append(chunk)
+                                        pendingThink.append(chunk)
+                                        if (pendingThink.length > 400) {
+                                            pendingThink.delete(0, pendingThink.length - 400)
+                                        }
+                                        val now = System.currentTimeMillis()
+                                        if (now - lastThinkEmit >= 100L) {
+                                            lastThinkEmit = now
+                                            onEvent(AgentLoopEvent.ThinkingDelta(pendingThink.toString()))
+                                            pendingThink.setLength(0)
+                                        }
                                     }
                                 }
                                 "signature_delta" -> {
@@ -696,7 +708,7 @@ class PiAgentClient(
                                         textByIdx.getOrPut(idx) { StringBuilder() }.append(chunk)
                                         textBuf.append(chunk)
                                         val now = System.currentTimeMillis()
-                                        if (now - lastEmit >= 38L) {
+                                        if (now - lastEmit >= 75L) {
                                             lastEmit = now
                                             onEvent(AgentLoopEvent.AssistantStreamUpdate(streamId, textBuf.toString()))
                                         }
@@ -994,6 +1006,8 @@ class PiAgentClient(
                 var inTok = 0
                 var outTok = 0
                 var lastEmit = 0L
+                var lastThinkEmit = 0L
+                val pendingThink = StringBuilder()
 
                 while (!source.exhausted()) {
                     val line = source.readUtf8Line() ?: break
@@ -1013,8 +1027,17 @@ class PiAgentClient(
                         else -> ""
                     }
                     if (rChunk.isNotEmpty()) {
-                        thinkingBuf.append(rChunk)
-                        onEvent(AgentLoopEvent.ThinkingDelta(thinkingBuf.toString()))
+                        if (thinkingBuf.length < 16_000) thinkingBuf.append(rChunk)
+                        pendingThink.append(rChunk)
+                        if (pendingThink.length > 400) {
+                            pendingThink.delete(0, pendingThink.length - 400)
+                        }
+                        val now = System.currentTimeMillis()
+                        if (now - lastThinkEmit >= 100L) {
+                            lastThinkEmit = now
+                            onEvent(AgentLoopEvent.ThinkingDelta(pendingThink.toString()))
+                            pendingThink.setLength(0)
+                        }
                     }
                     if (delta.has("content") && !delta.isNull("content")) {
                         val chunk = delta.optString("content", "")
@@ -1025,7 +1048,7 @@ class PiAgentClient(
                             }
                             textBuf.append(chunk)
                             val now = System.currentTimeMillis()
-                            if (now - lastEmit >= 38L) {
+                            if (now - lastEmit >= 75L) {
                                 lastEmit = now
                                 onEvent(AgentLoopEvent.AssistantStreamUpdate(streamId, textBuf.toString()))
                             }

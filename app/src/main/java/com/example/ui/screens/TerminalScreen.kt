@@ -97,6 +97,7 @@ import com.example.ui.components.extAccentColor
 import com.example.ui.components.rememberCrtFlickerAlpha
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.PiTheme
+import androidx.compose.runtime.withFrameNanos
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -197,11 +198,20 @@ fun TerminalScreen(
             val lastVisible = layout.visibleItemsInfo.lastOrNull()
             if (lastVisible != null && lastVisible.index == last) {
                 val delta = (lastVisible.offset + lastVisible.size) - layout.viewportEndOffset
-                if (delta > 0) {
+                if (delta > 2) {
                     listState.scrollBy(delta.toFloat())
                 }
             } else {
-                listState.scrollToItem(last, scrollOffset = 1_000_000)
+                listState.scrollToItem(last)
+                withFrameNanos { }
+                val postLayout = listState.layoutInfo
+                val postLast = postLayout.visibleItemsInfo.lastOrNull()
+                if (postLast != null && postLast.index == last) {
+                    val delta = (postLast.offset + postLast.size) - postLayout.viewportEndOffset
+                    if (delta > 2) {
+                        listState.scrollBy(delta.toFloat())
+                    }
+                }
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -258,26 +268,8 @@ fun TerminalScreen(
 
     LaunchedEffect(visibleEntries.size, tailContentSize, followAgent, userDragging) {
         if (followAgent && !userDragging && visibleEntries.isNotEmpty()) {
+            withFrameNanos { }
             scrollToExactBottom(animate = false)
-        }
-    }
-
-    LaunchedEffect(listState, followAgent, userDragging) {
-        if (!followAgent || userDragging) return@LaunchedEffect
-        snapshotFlow {
-            val info = listState.layoutInfo
-            val lastIdx = info.totalItemsCount - 1
-            val lastVis = info.visibleItemsInfo.lastOrNull()
-            val bottomEdge = if (lastVis != null && lastVis.index == lastIdx) {
-                lastVis.offset + lastVis.size
-            } else {
-                -1
-            }
-            Triple(info.totalItemsCount, bottomEdge, info.viewportEndOffset)
-        }.collect { (total, bottomEdge, viewportEnd) ->
-            if (followAgent && !userDragging && total > 0 && (bottomEdge < 0 || bottomEdge > viewportEnd)) {
-                scrollToExactBottom(animate = false)
-            }
         }
     }
 
