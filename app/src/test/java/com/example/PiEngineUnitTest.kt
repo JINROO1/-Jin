@@ -489,4 +489,54 @@ class PiEngineUnitTest {
         assertTrue("parallel" in com.example.engine.PiExtensionStore.VALID_ORCHESTRATIONS)
         assertTrue(com.example.engine.PI_COMMANDS.any { it.cmd == "/mode" })
     }
+
+    @Test
+    fun ollamaManager_urlsTagsCatalogAndHtmlParsing() {
+        val mgr = com.example.engine.PiOllamaManager
+        assertTrue(PI_COMMANDS.any { it.cmd == "/ollama" })
+
+        assertEquals("http://127.0.0.1:11434", mgr.deriveHostUrl(""))
+        assertEquals("http://127.0.0.1:11434", mgr.deriveHostUrl("http://127.0.0.1:11434/v1/chat/completions"))
+        assertEquals("http://192.168.1.50:11434", mgr.deriveHostUrl("192.168.1.50:11434/v1/"))
+        assertEquals("http://192.168.1.50:11434/v1/chat/completions", mgr.chatCompletionsUrl("192.168.1.50:11434"))
+
+        assertEquals("qwen2.5-coder:3b", mgr.sanitizeModelTag(" ollama/qwen2.5-coder:3b "))
+        assertEquals("hf.co/bartowski/gemma-3-1b:Q4_K_M", mgr.sanitizeModelTag("hf.co/bartowski/gemma-3-1b:Q4_K_M"))
+        assertNull(mgr.sanitizeModelTag(""))
+        assertNull(mgr.sanitizeModelTag("qwen; rm -rf /"))
+        assertNull(mgr.sanitizeModelTag("../secret"))
+
+        assertEquals("arm64", mgr.ollamaArchiveArchForAbi("arm64-v8a"))
+        assertEquals("amd64", mgr.ollamaArchiveArchForAbi("x86_64"))
+        assertNull(mgr.ollamaArchiveArchForAbi("armeabi-v7a"))
+        assertTrue(mgr.ollamaDownloadUrlsForArch("arm64").any { it.contains("ollama-linux-arm64") })
+
+        val codeHits = mgr.filterCatalog("qwen", category = "código")
+        assertTrue(codeHits.any { it.baseName == "qwen2.5-coder" })
+
+        val sampleHtml = """
+            <ul>
+              <li>
+                <a href="/library/qwen3">
+                  <span>qwen3</span>
+                  <p>Qwen 3 dense and MoE models.</p>
+                  <span>1.7b</span><span>4b</span><span>1.2M Pulls</span>
+                </a>
+              </li>
+              <li>
+                <a href="/library/gemma3">
+                  <span>gemma3</span>
+                  <p>Single-chip multimodal Gemma 3.</p>
+                  <span>1b</span><span>4b</span>
+                </a>
+              </li>
+            </ul>
+        """.trimIndent()
+        val parsed = mgr.parseOllamaLibraryHtml(sampleHtml)
+        assertEquals(2, parsed.size)
+        assertEquals("qwen3", parsed[0].baseName)
+        assertEquals("qwen3:1.7b", parsed[0].name)
+        assertTrue(parsed[0].isRemoteSearchHit)
+        assertEquals("gemma3:1b", parsed[1].name)
+    }
 }

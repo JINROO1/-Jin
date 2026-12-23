@@ -738,4 +738,71 @@ class PiRobolectricTest {
         vm.deleteExtension("ext_equipo_agentes")
         tmpWorkspace.deleteRecursively()
     }
+
+    @Test
+    fun ollamaManager_parsesApiJson_and_viewModelActivatesOllamaModel() {
+        val mgr = com.example.engine.PiOllamaManager
+
+        val tagsJson = """
+            {
+              "models": [
+                {
+                  "name": "qwen2.5-coder:3b",
+                  "size": 1929379840,
+                  "modified_at": "2026-03-01T12:00:00Z",
+                  "details": {
+                    "family": "qwen2",
+                    "parameter_size": "3.1B",
+                    "quantization_level": "Q4_K_M"
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val local = mgr.parseTagsResponse(tagsJson)
+        assertEquals(1, local.size)
+        assertEquals("qwen2.5-coder:3b", local[0].name)
+        assertEquals("3.1B", local[0].parameterSize)
+        assertEquals("Q4_K_M", local[0].quantization)
+        assertEquals(1929379840L, local[0].sizeBytes)
+
+        assertEquals(listOf("qwen2.5-coder:3b"), mgr.parseRunningModelsResponse(tagsJson))
+        assertEquals("0.6.8", mgr.parseVersionResponse("""{"version":"0.6.8"}"""))
+
+        val prog = mgr.parsePullProgressLine(
+            "qwen2.5-coder:3b",
+            """{"status":"pulling sha256","total":1000,"completed":250}"""
+        )
+        assertNotNull(prog)
+        assertEquals(25, prog?.percent)
+        assertEquals("pulling sha256", prog?.status)
+
+        val errProg = mgr.parsePullProgressLine("bad", """{"error":"pull model manifest: file does not exist"}""")
+        assertTrue(errProg?.error?.contains("does not exist") == true)
+
+        assertEquals("""{"model":"qwen2.5-coder:3b","stream":true}""", mgr.buildPullRequestBody("qwen2.5-coder:3b"))
+        assertEquals("""{"model":"qwen2.5-coder:3b"}""", mgr.buildDeleteRequestBody("qwen2.5-coder:3b"))
+
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = PiViewModel(app)
+        assertTrue(vm.buildPaletteActions().any { it.id == "open_ollama" })
+
+        vm.setOllamaDialogOpen(true, initialHostUrl = "http://127.0.0.1:11434/v1/chat/completions")
+        assertTrue(vm.state.value.ollamaDialogOpen)
+        assertEquals("http://127.0.0.1:11434", vm.state.value.ollamaHostUrl)
+
+        vm.useOllamaModel("qwen2.5-coder:3b", closeDialogs = true)
+        assertFalse(vm.state.value.ollamaDialogOpen)
+        assertEquals(PiProvider.OLLAMA, vm.state.value.providerConfig.provider)
+        assertEquals("qwen2.5-coder:3b", vm.state.value.activeModel)
+        assertEquals("http://127.0.0.1:11434/v1/chat/completions", vm.state.value.providerConfig.baseUrl)
+        assertTrue(vm.state.value.providerKeyReady)
+
+        vm.searchOllamaCatalog("gemma", category = "ligero")
+        assertTrue(vm.state.value.ollamaCatalogModels.any { it.baseName == "gemma3" })
+
+        vm.selectModelFromPicker("smollm2:360m")
+        assertEquals(PiProvider.OLLAMA, vm.state.value.providerConfig.provider)
+        assertEquals("smollm2:360m", vm.state.value.activeModel)
+    }
 }

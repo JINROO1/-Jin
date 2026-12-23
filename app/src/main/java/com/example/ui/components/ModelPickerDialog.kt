@@ -45,11 +45,15 @@ fun ModelPickerDialog(
     bansosEnabled: Boolean,
     bansosDaemonAlive: Boolean,
     bansosBusy: Boolean,
+    isOllamaActive: Boolean = false,
+    ollamaInstalled: Boolean = false,
+    ollamaServerAlive: Boolean = false,
     providerLabel: String,
     onSelectModel: (String) -> Unit,
     onRefreshModels: () -> Unit,
     onStartDaemon: () -> Unit,
     onOpenLogs: () -> Unit,
+    onOpenOllamaManager: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val palette = PiTheme.palette
@@ -223,10 +227,42 @@ fun ModelPickerDialog(
                 }
             } else {
                 Text(
-                    text = "proveedor activo: $providerLabel",
+                    text = "proveedor activo: $providerLabel" + if (isOllamaActive) {
+                        if (ollamaServerAlive) " · servidor ON" else if (ollamaInstalled) " · servidor OFF" else " · sin instalar"
+                    } else "",
                     fontFamily = JetBrainsMonoFamily,
                     fontSize = 11.sp,
                     color = palette.dim
+                )
+            }
+
+            // Botón directo para descargar Ollama y buscar/descargar/activar sus modelos
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(palette.accents.cyan.copy(alpha = 0.10f))
+                    .border(1.dp, palette.accents.cyan.copy(alpha = 0.45f), RoundedCornerShape(9.dp))
+                    .clickable(onClick = onOpenOllamaManager)
+                    .testTag("model_picker_open_ollama")
+                    .padding(horizontal = 11.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = if (ollamaInstalled) "🦙 Ollama: gestionar / buscar modelos" else "⬇ descargar Ollama y modelos locales",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 11.sp,
+                    color = palette.accents.cyan
+                )
+                Text(
+                    text = if (ollamaServerAlive) "ON ▸" else "abrir ▸",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 10.5.sp,
+                    color = if (ollamaServerAlive) palette.accents.green else palette.accents.cyan
                 )
             }
 

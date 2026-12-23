@@ -186,7 +186,7 @@ object RootfsInstaller {
         """.trimIndent()
     }
 
-    private fun detectCompression(buffered: BufferedInputStream, nameHint: String): Compression {
+    internal fun detectCompression(buffered: BufferedInputStream, nameHint: String): Compression {
         val lower = nameHint.lowercase()
         return when {
             detectXz(buffered) || lower.endsWith(".tar.xz") || lower.endsWith(".txz") || lower.endsWith(".xz") -> Compression.XZ
@@ -253,6 +253,21 @@ object RootfsInstaller {
         return b0 == 0xFD && b1 == 0x37 && b2 == 0x7A && b3 == 0x58 && b4 == 0x5A && b5 == 0x00
     }
 
+    internal fun extractOverlayTarStream(
+        rawStream: InputStream,
+        compression: Compression,
+        targetDir: File,
+        onProgress: (String) -> Unit
+    ): InstallResult {
+        targetDir.mkdirs()
+        val extracted = extractTarLoop(rawStream, compression, targetDir, onProgress)
+        return InstallResult(
+            ok = extracted > 0,
+            message = if (extracted > 0) "extraídos $extracted archivos en ${targetDir.name}" else "archivo vacío o sin entradas",
+            filesExtracted = extracted
+        )
+    }
+
     private fun extractTarStream(
         rawStream: InputStream,
         compression: Compression,
@@ -263,6 +278,31 @@ object RootfsInstaller {
             targetDir.deleteRecursively()
         }
         targetDir.mkdirs()
+        val extracted = extractTarLoop(rawStream, compression, targetDir, onProgress)
+        unwrapSingleRootSubdirIfNeeded(targetDir)
+        ensureRootfsRuntimeFiles(targetDir)
+        val hasShell = hasShellInDir(targetDir)
+        return if (hasShell) {
+            InstallResult(
+                ok = true,
+                message = "rootfs listo ($extracted entradas) · DNS, /tmp y perfil configurados",
+                filesExtracted = extracted
+            )
+        } else {
+            InstallResult(
+                ok = false,
+                message = "archivo extraído ($extracted entradas), pero no se encontró bin/sh en el rootfs",
+                filesExtracted = extracted
+            )
+        }
+    }
+
+    private fun extractTarLoop(
+        rawStream: InputStream,
+        compression: Compression,
+        targetDir: File,
+        onProgress: (String) -> Unit
+    ): Int {
         val canonicalRoot = targetDir.canonicalPath
         val input: InputStream = when (compression) {
             Compression.GZIP -> GZIPInputStream(BufferedInputStream(rawStream, 32 * 1024), 32 * 1024)
@@ -383,23 +423,7 @@ object RootfsInstaller {
                 }
             }
         }
-
-        unwrapSingleRootSubdirIfNeeded(targetDir)
-        ensureRootfsRuntimeFiles(targetDir)
-        val hasShell = hasShellInDir(targetDir)
-        return if (hasShell) {
-            InstallResult(
-                ok = true,
-                message = "rootfs listo ($extracted entradas) · DNS, /tmp y perfil configurados",
-                filesExtracted = extracted
-            )
-        } else {
-            InstallResult(
-                ok = false,
-                message = "archivo extraído ($extracted entradas), pero no se encontró bin/sh en el rootfs",
-                filesExtracted = extracted
-            )
-        }
+        return extracted
     }
 
     private fun hasShellInDir(dir: File): Boolean =

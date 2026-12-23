@@ -16,6 +16,8 @@ import com.example.engine.LinuxBackend
 import com.example.engine.LinuxDistro
 import com.example.engine.LinuxEnvDiagnostics
 import com.example.engine.McpToolDef
+import com.example.engine.OllamaCatalogModel
+import com.example.engine.OllamaLocalModel
 import com.example.engine.PI_COMMANDS
 import com.example.engine.PI_MODELS
 import com.example.engine.PaletteAction
@@ -41,6 +43,7 @@ import com.example.engine.PiKeyStore
 import com.example.engine.PiMcpClient
 import com.example.engine.PiMode
 import com.example.engine.PiNativeBridge
+import com.example.engine.PiOllamaManager
 import com.example.engine.PiPreferences
 import com.example.engine.PiPricing
 import com.example.engine.PiProvider
@@ -224,6 +227,8 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                 tokOut = loadedSession?.tokOut ?: 0,
                 costUsd = loadedSession?.costUsd ?: 0.0,
                 exchanges = loadedSession?.messages?.count { m -> m.role == "assistant" } ?: 0,
+                ollamaHostUrl = if (savedProvider.provider == PiProvider.OLLAMA) PiOllamaManager.deriveHostUrl(savedProvider.baseUrl) else PiOllamaManager.DEFAULT_HOST_URL,
+                ollamaInstalled = PiOllamaManager.findBinaryInRootfs(diag) != null,
                 entries = seedEntries
             )
         }
@@ -272,6 +277,10 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        if (savedProvider.provider == PiProvider.OLLAMA || PiOllamaManager.findBinaryInRootfs(diag) != null) {
+            refreshOllamaStatus(silent = true)
+        }
+
         viewModelScope.launch {
             while (true) {
                 delay(1000L)
@@ -283,6 +292,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         PiBackgroundService.setStopListener(null)
         agentClient.cancelActiveCall()
+        PiOllamaManager.cancelActivePull()
         PiBansosExtension.stopManagedDaemon()
         ptyObserverJob?.cancel()
         ptySessions.values.forEach { it.stop() }
@@ -292,7 +302,8 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun syncBgServiceIdle() {
         val anyPtyRunning = ptySessions.values.any { it.state.value.running }
-        if (!_state.value.busy && !_state.value.rootfsBusy && !_state.value.bansosInstallBusy && !anyPtyRunning) {
+        val st = _state.value
+        if (!st.busy && !st.rootfsBusy && !st.bansosInstallBusy && !st.ollamaInstallBusy && st.ollamaPullingModel == null && !anyPtyRunning) {
             PiBackgroundService.stop(getApplication())
         }
     }
@@ -1566,12 +1577,16 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     private fun isBansosExtensionEnabled(): Boolean =
         _state.value.extensions.any { it.id == PiBansosExtension.EXTENSION_ID && it.enabled }
 
+    private fun isBansosProviderActive(): Boolean =
+        isBansosExtensionEnabled() && _state.value.providerConfig.provider != PiProvider.OLLAMA
+
     fun setModelPickerOpen(open: Boolean) {
         _state.update { it.copy(modelPickerOpen = open) }
         if (open) {
             PiSoundSynth.tick()
-            if (isBansosExtensionEnabled()) {
-                refreshBansosModelsForPicker()
+            when {
+                _state.value.providerConfig.provider == PiProvider.OLLAMA -> refreshOllamaStatus(silent = true)
+                isBansosExtensionEnabled() -> refreshBansosModelsForPicker()
             }
         }
     }
@@ -1625,7 +1640,11 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     fun selectModelFromPicker(model: String) {
         val target = model.trim()
         if (target.isEmpty()) return
-        if (isBansosExtensionEnabled()) {
+        if (_state.value.providerConfig.provider == PiProvider.OLLAMA) {
+            useOllamaModel(target, closeDialogs = true)
+            return
+        }
+        if (isBansosProviderActive()) {
             viewModelScope.launch {
                 _state.update { it.copy(bansosPickerBusy = true) }
                 var probe = PiBansosExtension.probeLocalDaemonSnapshot()
@@ -1733,6 +1752,414 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                     showToast(err.message?.take(80) ?: "error en relay", "⚠", isWarning = true)
                 }
             )
+        }
+    }
+
+    // ---------------------------------------------------------
+    // Ollama: descarga, servidor local, búsqueda, pull y activación
+    // ---------------------------------------------------------
+
+    fun setOllamaDialogOpen(open: Boolean, initialHostUrl: String? = null) {
+        val nextHost = initialHostUrl?.let { PiOllamaManager.deriveHostUrl(it) } ?: _state.value.ollamaHostUrl
+        _state.update {
+            it.copy(
+                ollamaDialogOpen = open,
+                ollamaHostUrl = nextHost
+            )
+        }
+        if (open) {
+            PiSoundSynth.tick()
+            refreshOllamaStatus(silent = true)
+        }
+    }
+
+    fun setOllamaHostUrl(rawUrl: String) {
+        _state.update { it.copy(ollamaHostUrl = rawUrl) }
+    }
+
+    fun refreshOllamaStatus(silent: Boolean = false) {
+        val diag = _state.value.envDiagnostics ?: inspectCurrentEnv(_state.value.distro)
+        val plan = _state.value.launchPlan
+        val host = PiOllamaManager.deriveHostUrl(_state.value.ollamaHostUrl)
+        viewModelScope.launch {
+            if (!silent) _state.update { it.copy(ollamaBusy = true) }
+            val snap = PiOllamaManager.probeSnapshot(diag, plan, host)
+            _state.update { st ->
+                val ollamaSelected = st.providerConfig.provider == PiProvider.OLLAMA
+                val localNames = snap.localModels.map { it.name }.distinct()
+                st.copy(
+                    ollamaBusy = false,
+                    ollamaInstalled = snap.installed,
+                    ollamaCliVersion = snap.cliVersion,
+                    ollamaServerAlive = snap.serverAlive,
+                    ollamaHostUrl = snap.hostUrl,
+                    ollamaLocalModels = snap.localModels,
+                    ollamaRunningModels = snap.runningModels,
+                    ollamaLogs = PiOllamaManager.recentLogs(),
+                    extProviderModels = if (ollamaSelected && localNames.isNotEmpty()) localNames else st.extProviderModels,
+                    ollamaStatusText = when {
+                        snap.serverAlive -> "servidor activo en ${snap.hostUrl} · ${snap.localModels.size} modelos locales"
+                        snap.installed -> "Ollama instalado${if (snap.cliVersion.isNotBlank()) " (${snap.cliVersion})" else ""} · servidor apagado"
+                        diag.rootfsInstalled -> "Ollama no instalado en ${st.distro.key}"
+                        else -> "instala Linux en «entorno» o conecta un servidor Ollama remoto"
+                    }
+                )
+            }
+        }
+    }
+
+    fun installOllama() {
+        if (_state.value.ollamaInstallBusy) return
+        val distro = _state.value.distro
+        val diag = inspectCurrentEnv(distro)
+        rebuildLaunchPlan(distro = distro, diag = diag)
+        val plan = _state.value.launchPlan
+        if (!diag.rootfsInstalled || plan == null) {
+            _state.update {
+                it.copy(
+                    ollamaStatusText = "requiere entorno Linux (${distro.label}) instalado",
+                    ollamaDialogOpen = false,
+                    providerDialogOpen = false
+                )
+            }
+            selectTab(PiTab.ENTORNO)
+            PiSoundSynth.err()
+            showToast("instala primero Linux (${distro.label}) en «entorno»", "⚠", isWarning = true)
+            return
+        }
+
+        val host = PiOllamaManager.deriveHostUrl(_state.value.ollamaHostUrl)
+        viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    ollamaInstallBusy = true,
+                    ollamaBusy = true,
+                    ollamaStatusText = "preparando descarga de Ollama (${diag.primaryAbi})…"
+                )
+            }
+            PiBackgroundService.updateStatus(getApplication(), "Descargando Ollama en ${distro.key}…")
+            try {
+                val res = PiOllamaManager.installOllamaInRootfs(
+                    context = getApplication(),
+                    distro = distro,
+                    diag = diag,
+                    launchPlan = plan,
+                    hostUrl = host,
+                    onProgress = { msg ->
+                        _state.update { it.copy(ollamaStatusText = msg) }
+                    }
+                )
+                val updatedDiag = inspectCurrentEnv(distro)
+                rebuildLaunchPlan(distro = distro, diag = updatedDiag)
+                if (res.isSuccess) {
+                    val msg = res.getOrThrow()
+                    PiSoundSynth.chime()
+                    showToast("Ollama descargado y listo", "🦙")
+                    appendEntry(TermEntry.SysMsg(uid(), "🦙 $msg"))
+                    _state.update {
+                        it.copy(
+                            ollamaInstallBusy = false,
+                            ollamaBusy = false,
+                            ollamaInstalled = true,
+                            ollamaStatusText = msg
+                        )
+                    }
+                    refreshOllamaStatus(silent = true)
+                } else {
+                    val err = res.exceptionOrNull()?.message ?: "error instalando Ollama"
+                    PiSoundSynth.err()
+                    showToast(err.take(90), "✖", isError = true)
+                    _state.update {
+                        it.copy(
+                            ollamaInstallBusy = false,
+                            ollamaBusy = false,
+                            ollamaStatusText = "✖ $err",
+                            ollamaLogs = PiOllamaManager.recentLogs()
+                        )
+                    }
+                }
+            } finally {
+                _state.update { it.copy(ollamaInstallBusy = false, ollamaBusy = false) }
+                syncBgServiceIdle()
+            }
+        }
+    }
+
+    fun startOllamaServer() {
+        val diag = _state.value.envDiagnostics ?: inspectCurrentEnv(_state.value.distro)
+        val plan = _state.value.launchPlan
+        val host = PiOllamaManager.deriveHostUrl(_state.value.ollamaHostUrl)
+        if (!diag.rootfsInstalled || plan == null) {
+            showToast("instala primero Linux en «entorno»", "⚠", isWarning = true)
+            return
+        }
+        viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    ollamaBusy = true,
+                    ollamaStatusText = "iniciando servidor ollama serve en $host…"
+                )
+            }
+            val ok = PiOllamaManager.startDaemon(plan, host)
+            val snap = PiOllamaManager.probeSnapshot(diag, plan, host)
+            _state.update { st ->
+                st.copy(
+                    ollamaBusy = false,
+                    ollamaInstalled = snap.installed,
+                    ollamaCliVersion = snap.cliVersion,
+                    ollamaServerAlive = ok || snap.serverAlive,
+                    ollamaHostUrl = snap.hostUrl,
+                    ollamaLocalModels = snap.localModels,
+                    ollamaRunningModels = snap.runningModels,
+                    ollamaLogs = PiOllamaManager.recentLogs(),
+                    ollamaStatusText = if (ok || snap.serverAlive) {
+                        "servidor Ollama activo en ${snap.hostUrl}"
+                    } else {
+                        "no respondió en ${snap.hostUrl} (revisa logs)"
+                    }
+                )
+            }
+            if (ok || snap.serverAlive) {
+                PiSoundSynth.chime()
+                showToast("servidor Ollama activo", "🦙")
+            } else {
+                PiSoundSynth.err()
+                showToast("ollama serve no respondió", "⚠", isWarning = true)
+            }
+        }
+    }
+
+    fun stopOllamaServer() {
+        val plan = _state.value.launchPlan
+        viewModelScope.launch {
+            _state.update { it.copy(ollamaBusy = true, ollamaStatusText = "deteniendo servidor Ollama…") }
+            PiOllamaManager.stopDaemon(plan)
+            _state.update {
+                it.copy(
+                    ollamaBusy = false,
+                    ollamaServerAlive = false,
+                    ollamaRunningModels = emptyList(),
+                    ollamaLogs = PiOllamaManager.recentLogs(),
+                    ollamaStatusText = "servidor Ollama detenido"
+                )
+            }
+            PiSoundSynth.tick()
+            showToast("Ollama detenido", "■")
+        }
+    }
+
+    fun searchOllamaCatalog(query: String, category: String = _state.value.ollamaCategory) {
+        val instant = PiOllamaManager.filterCatalog(query, category)
+        _state.update {
+            it.copy(
+                ollamaSearchQuery = query,
+                ollamaCategory = category,
+                ollamaCatalogModels = instant,
+                ollamaSearching = query.trim().length >= 2
+            )
+        }
+        if (query.trim().length < 2) return
+        viewModelScope.launch {
+            val merged = PiOllamaManager.searchCatalog(query, category)
+            if (_state.value.ollamaSearchQuery == query && _state.value.ollamaCategory == category) {
+                _state.update { it.copy(ollamaCatalogModels = merged, ollamaSearching = false) }
+            }
+        }
+    }
+
+    fun pullOllamaModel(modelTag: String, autoUseWhenDone: Boolean = false) {
+        val cleanTag = PiOllamaManager.sanitizeModelTag(modelTag)
+        if (cleanTag == null) {
+            PiSoundSynth.err()
+            showToast("nombre de modelo inválido (ej: qwen2.5-coder:3b)", "⚠", isWarning = true)
+            return
+        }
+        if (_state.value.ollamaPullingModel != null) {
+            showToast("ya hay una descarga en curso (${_state.value.ollamaPullingModel})", "⚠", isWarning = true)
+            return
+        }
+        val diag = _state.value.envDiagnostics ?: inspectCurrentEnv(_state.value.distro)
+        val plan = _state.value.launchPlan
+        val host = PiOllamaManager.deriveHostUrl(_state.value.ollamaHostUrl)
+
+        viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    ollamaPullingModel = cleanTag,
+                    ollamaPullStatus = "verificando servidor Ollama…",
+                    ollamaPullPercent = null
+                )
+            }
+            PiBackgroundService.updateStatus(getApplication(), "Descargando modelo $cleanTag…")
+            try {
+                var snap = PiOllamaManager.probeSnapshot(diag, plan, host)
+                if (!snap.serverAlive) {
+                    if (!snap.installed && diag.rootfsInstalled && plan != null) {
+                        _state.update { it.copy(ollamaPullStatus = "Ollama no instalado — descarga Ollama primero") }
+                        PiSoundSynth.err()
+                        showToast("pulsa «descargar ollama» primero", "⚠", isWarning = true)
+                        return@launch
+                    }
+                    if (plan != null && diag.rootfsInstalled) {
+                        _state.update { it.copy(ollamaPullStatus = "iniciando ollama serve…") }
+                        PiOllamaManager.startDaemon(plan, host)
+                        snap = PiOllamaManager.probeSnapshot(diag, plan, host)
+                    }
+                }
+                if (!snap.serverAlive) {
+                    _state.update { it.copy(ollamaPullStatus = "✖ servidor Ollama apagado en $host") }
+                    PiSoundSynth.err()
+                    showToast("inicia el servidor Ollama primero", "⚠", isWarning = true)
+                    return@launch
+                }
+
+                val res = PiOllamaManager.pullModelStreaming(host, cleanTag) { prog ->
+                    val detail = buildString {
+                        append(prog.status)
+                        if (prog.percent != null) {
+                            append(" (${prog.percent}%)")
+                        }
+                        if (prog.total > 0L) {
+                            append(" · ${PiOllamaManager.formatSizeBytes(prog.completed)}/${PiOllamaManager.formatSizeBytes(prog.total)}")
+                        }
+                    }
+                    _state.update {
+                        it.copy(
+                            ollamaPullStatus = detail,
+                            ollamaPullPercent = prog.percent
+                        )
+                    }
+                }
+
+                if (res.isSuccess) {
+                    val refreshed = PiOllamaManager.probeSnapshot(diag, plan, host)
+                    _state.update {
+                        it.copy(
+                            ollamaServerAlive = refreshed.serverAlive,
+                            ollamaLocalModels = refreshed.localModels,
+                            ollamaRunningModels = refreshed.runningModels,
+                            ollamaStatusText = "✔ modelo $cleanTag descargado y listo",
+                            ollamaPullingModel = null,
+                            ollamaPullStatus = "",
+                            ollamaPullPercent = null
+                        )
+                    }
+                    PiSoundSynth.chime()
+                    showToast("modelo $cleanTag listo para usar", "✔")
+                    if (autoUseWhenDone) {
+                        useOllamaModel(cleanTag, closeDialogs = false)
+                    }
+                } else {
+                    val err = res.exceptionOrNull()?.message ?: "error descargando $cleanTag"
+                    PiSoundSynth.err()
+                    showToast(err.take(90), "✖", isError = true)
+                    _state.update {
+                        it.copy(
+                            ollamaPullingModel = null,
+                            ollamaPullStatus = "",
+                            ollamaPullPercent = null,
+                            ollamaStatusText = "✖ $err"
+                        )
+                    }
+                }
+            } finally {
+                _state.update { it.copy(ollamaPullingModel = null, ollamaPullPercent = null) }
+                syncBgServiceIdle()
+            }
+        }
+    }
+
+    fun cancelOllamaPull() {
+        if (PiOllamaManager.cancelActivePull()) {
+            _state.update {
+                it.copy(
+                    ollamaPullingModel = null,
+                    ollamaPullStatus = "",
+                    ollamaPullPercent = null,
+                    ollamaStatusText = "descarga cancelada"
+                )
+            }
+            PiSoundSynth.tick()
+            showToast("descarga cancelada", "⏹")
+        }
+    }
+
+    fun deleteOllamaModel(modelTag: String) {
+        val host = PiOllamaManager.deriveHostUrl(_state.value.ollamaHostUrl)
+        viewModelScope.launch {
+            _state.update { it.copy(ollamaBusy = true) }
+            val res = PiOllamaManager.deleteModel(host, modelTag)
+            val diag = _state.value.envDiagnostics ?: inspectCurrentEnv(_state.value.distro)
+            val snap = PiOllamaManager.probeSnapshot(diag, _state.value.launchPlan, host)
+            _state.update {
+                it.copy(
+                    ollamaBusy = false,
+                    ollamaLocalModels = snap.localModels,
+                    ollamaRunningModels = snap.runningModels,
+                    ollamaServerAlive = snap.serverAlive,
+                    ollamaStatusText = res.getOrElse { e -> "✖ ${e.message}" }
+                )
+            }
+            if (res.isSuccess) {
+                PiSoundSynth.ok()
+                showToast("eliminado: $modelTag", "⌫")
+            } else {
+                PiSoundSynth.err()
+                showToast(res.exceptionOrNull()?.message?.take(80) ?: "no se pudo eliminar", "✖", isError = true)
+            }
+        }
+    }
+
+    fun useOllamaModel(modelTag: String, closeDialogs: Boolean = true) {
+        val cleanTag = PiOllamaManager.sanitizeModelTag(modelTag) ?: modelTag.trim()
+        if (cleanTag.isEmpty()) return
+        val host = PiOllamaManager.deriveHostUrl(_state.value.ollamaHostUrl)
+        val endpoint = PiOllamaManager.chatCompletionsUrl(host)
+        val prev = _state.value.providerConfig
+        val updated = prev.copy(
+            provider = PiProvider.OLLAMA,
+            model = cleanTag,
+            baseUrl = endpoint
+        )
+        keyStore.saveProviderConfig(updated)
+        val localNames = _state.value.ollamaLocalModels.map { it.name }.ifEmpty { listOf(cleanTag) }
+        val pool = (localNames + cleanTag).distinct()
+        val idx = pool.indexOf(cleanTag).coerceAtLeast(0)
+        _state.update {
+            it.copy(
+                providerConfig = updated,
+                providerKeyReady = true,
+                extProviderModels = pool,
+                modelIndex = idx,
+                ollamaHostUrl = host,
+                ollamaDialogOpen = if (closeDialogs) false else it.ollamaDialogOpen,
+                modelPickerOpen = if (closeDialogs) false else it.modelPickerOpen,
+                providerDialogOpen = if (closeDialogs) false else it.providerDialogOpen,
+                ollamaStatusText = "✔ activo en agente: $cleanTag"
+            )
+        }
+        PiSoundSynth.chime()
+        showToast("listo para usar: ollama · $cleanTag", "🦙")
+
+        // Si el servidor local no está arriba pero tenemos Ollama instalado en rootfs, arrancarlo automáticamente
+        if (!_state.value.ollamaServerAlive) {
+            val diag = _state.value.envDiagnostics ?: inspectCurrentEnv(_state.value.distro)
+            val plan = _state.value.launchPlan
+            if (diag.rootfsInstalled && plan != null && PiOllamaManager.findBinaryInRootfs(diag) != null) {
+                viewModelScope.launch {
+                    val up = PiOllamaManager.startDaemon(plan, host)
+                    if (up) {
+                        val snap = PiOllamaManager.probeSnapshot(diag, plan, host)
+                        _state.update {
+                            it.copy(
+                                ollamaServerAlive = true,
+                                ollamaLocalModels = snap.localModels,
+                                ollamaStatusText = "servidor activo · $cleanTag listo"
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2649,6 +3076,35 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             "/extensions" -> setMcpDialogOpen(true, initialTab = 1)
             "/mcp" -> setMcpDialogOpen(true, initialTab = 0)
             "/skills" -> setMcpDialogOpen(true, initialTab = 2)
+            "/ollama" -> {
+                val parts = arg.trim().split(Regex("\\s+"), limit = 2).filter { it.isNotBlank() }
+                val sub = parts.firstOrNull()?.lowercase().orEmpty()
+                val rest = parts.getOrNull(1).orEmpty().trim()
+                when (sub) {
+                    "", "ui", "open" -> setOllamaDialogOpen(true)
+                    "install", "download" -> installOllama()
+                    "start" -> startOllamaServer()
+                    "stop" -> stopOllamaServer()
+                    "pull" -> if (rest.isBlank()) setOllamaDialogOpen(true) else pullOllamaModel(rest, autoUseWhenDone = true)
+                    "use" -> if (rest.isBlank()) setOllamaDialogOpen(true) else useOllamaModel(rest, closeDialogs = true)
+                    "delete", "rm" -> if (rest.isBlank()) setOllamaDialogOpen(true) else deleteOllamaModel(rest)
+                    "search" -> {
+                        setOllamaDialogOpen(true)
+                        if (rest.isNotBlank()) searchOllamaCatalog(rest)
+                    }
+                    "list", "models" -> {
+                        refreshOllamaStatus(silent = false)
+                        val names = _state.value.ollamaLocalModels.joinToString("\n") {
+                            "• ${it.name} (${PiOllamaManager.formatSizeBytes(it.sizeBytes)})"
+                        }.ifBlank { "(sin modelos descargados o servidor apagado)" }
+                        appendEntry(TermEntry.SysMsg(uid(), "🦙 Modelos Ollama (${_state.value.ollamaHostUrl}):\n$names"))
+                    }
+                    else -> {
+                        setOllamaDialogOpen(true)
+                        searchOllamaCatalog(arg.trim())
+                    }
+                }
+            }
             "/reload" -> reloadExtensionsAndContext()
             "/pty" -> {
                 selectTab(PiTab.PTY)
@@ -3158,6 +3614,12 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         }
         return listOf(
             PaletteAction("open_provider", "⚙", "Configurar proveedor / API key", "byok") { setProviderDialogOpen(true) },
+            PaletteAction(
+                "open_ollama",
+                "🦙",
+                if (_state.value.ollamaInstalled) "Ollama · gestionar/descargar modelos" else "Descargar e instalar Ollama local",
+                "/ollama"
+            ) { setOllamaDialogOpen(true) },
             PaletteAction("open_sessions", "◫", "Sesiones & importar carpeta", "multi") { setSessionsDialogOpen(true) },
             PaletteAction("open_projects", "⌂", "Proyectos del workspace", _state.value.activeProjectName) { setProjectsDialogOpen(true) },
             PaletteAction("open_mcp", "⚡", "Servidores MCP", "/mcp") { setMcpDialogOpen(true, initialTab = 0) },

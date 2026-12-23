@@ -72,6 +72,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.engine.PI_MODELS
 import com.example.engine.PiBansosExtension
+import com.example.engine.PiProvider
 import com.example.engine.PiTab
 import com.example.ui.PiViewModel
 import com.example.ui.components.AmbientAuroraAndParticles
@@ -82,6 +83,7 @@ import com.example.ui.components.ExtensionPanelDialog
 import com.example.ui.components.McpAndSkillsDialog
 import com.example.ui.components.ModePickerDialog
 import com.example.ui.components.ModelPickerDialog
+import com.example.ui.components.OllamaManagerDialog
 import com.example.ui.components.ProjectsDialog
 import com.example.ui.components.ProviderSettingsDialog
 import com.example.ui.components.SessionsDialog
@@ -162,8 +164,9 @@ private fun PiTerminalAppShell(
         }
     }
 
-    BackHandler(enabled = state.paletteOpen || state.consoleSheetOpen || state.providerDialogOpen || state.sessionsDialogOpen || state.mcpDialogOpen || state.activeTab != PiTab.TERMINAL) {
+    BackHandler(enabled = state.paletteOpen || state.consoleSheetOpen || state.providerDialogOpen || state.sessionsDialogOpen || state.mcpDialogOpen || state.ollamaDialogOpen || state.activeTab != PiTab.TERMINAL) {
         when {
+            state.ollamaDialogOpen -> vm.setOllamaDialogOpen(false)
             state.mcpDialogOpen -> vm.setMcpDialogOpen(false)
             state.sessionsDialogOpen -> vm.setSessionsDialogOpen(false)
             state.providerDialogOpen -> vm.setProviderDialogOpen(false)
@@ -362,6 +365,8 @@ private fun PiTerminalAppShell(
                                 onDeleteRootfs = vm::deleteInstalledRootfs,
                                 onBootstrapPackages = vm::bootstrapRootfsPackages,
                                 onSelfCheckProot = vm::runProotSelfCheck,
+                                onOpenOllamaManager = { vm.setOllamaDialogOpen(true) },
+                                onInstallOllama = vm::installOllama,
                                 onCopy = vm::copyToClipboard
                             )
                             PiTab.TOKENS -> TokensScreen(onCopyHex = vm::copyToClipboard)
@@ -428,6 +433,13 @@ private fun PiTerminalAppShell(
             ProviderSettingsDialog(
                 initialConfig = state.providerConfig,
                 hasStoredKeyFor = vm::hasStoredKeyFor,
+                ollamaInstalled = state.ollamaInstalled,
+                ollamaServerAlive = state.ollamaServerAlive,
+                ollamaLocalCount = state.ollamaLocalModels.size,
+                onOpenOllamaManager = { hintUrl ->
+                    vm.setProviderDialogOpen(false)
+                    vm.setOllamaDialogOpen(true, initialHostUrl = hintUrl)
+                },
                 onSave = vm::saveProviderConfig,
                 onTestConnection = vm::testProviderConnection,
                 onDismiss = { vm.setProviderDialogOpen(false) }
@@ -514,15 +526,19 @@ private fun PiTerminalAppShell(
             )
         }
 
-        // Selector cómodo de modelos (con soporte pi-bansos)
+        // Selector cómodo de modelos (con soporte pi-bansos y Ollama local)
         if (state.modelPickerOpen) {
-            val bansosEnabled = state.extensions.any {
+            val isOllamaActive = state.providerConfig.provider == PiProvider.OLLAMA
+            val bansosEnabled = !isOllamaActive && state.extensions.any {
                 it.id == PiBansosExtension.EXTENSION_ID && it.enabled
             }
-            val modelsToShow = if (bansosEnabled) {
-                state.extProviderModels
-            } else {
-                (listOf(state.providerConfig.provider.defaultModel) + PI_MODELS).distinct()
+            val modelsToShow = when {
+                isOllamaActive -> {
+                    val local = state.ollamaLocalModels.map { it.name }
+                    (local + listOf(state.activeModel)).filter { it.isNotBlank() }.distinct()
+                }
+                bansosEnabled -> state.extProviderModels
+                else -> (listOf(state.providerConfig.provider.defaultModel) + PI_MODELS).distinct()
             }
             ModelPickerDialog(
                 activeModel = state.activeModel,
@@ -530,6 +546,9 @@ private fun PiTerminalAppShell(
                 bansosEnabled = bansosEnabled,
                 bansosDaemonAlive = state.bansosDaemonAlive,
                 bansosBusy = state.bansosPickerBusy,
+                isOllamaActive = isOllamaActive,
+                ollamaInstalled = state.ollamaInstalled,
+                ollamaServerAlive = state.ollamaServerAlive,
                 providerLabel = state.providerConfig.provider.label,
                 onSelectModel = vm::selectModelFromPicker,
                 onRefreshModels = vm::refreshBansosModelsForPicker,
@@ -538,7 +557,30 @@ private fun PiTerminalAppShell(
                     vm.setModelPickerOpen(false)
                     vm.submit("/bansos logs")
                 },
+                onOpenOllamaManager = {
+                    vm.setModelPickerOpen(false)
+                    vm.setOllamaDialogOpen(true)
+                },
                 onDismiss = { vm.setModelPickerOpen(false) }
+            )
+        }
+
+        // Gestor completo de Ollama (descarga, servidor local, búsqueda y pull de modelos)
+        if (state.ollamaDialogOpen) {
+            OllamaManagerDialog(
+                state = state,
+                onInstallOllama = vm::installOllama,
+                onStartServer = vm::startOllamaServer,
+                onStopServer = vm::stopOllamaServer,
+                onRefresh = { vm.refreshOllamaStatus(silent = false) },
+                onUpdateHostUrl = vm::setOllamaHostUrl,
+                onSearchCatalog = vm::searchOllamaCatalog,
+                onPullModel = vm::pullOllamaModel,
+                onCancelPull = vm::cancelOllamaPull,
+                onDeleteModel = vm::deleteOllamaModel,
+                onUseModel = { tag -> vm.useOllamaModel(tag, closeDialogs = true) },
+                onOpenLinuxEnv = { vm.selectTab(PiTab.ENTORNO) },
+                onDismiss = { vm.setOllamaDialogOpen(false) }
             )
         }
 

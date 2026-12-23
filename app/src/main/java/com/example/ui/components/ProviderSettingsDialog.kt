@@ -56,6 +56,10 @@ import kotlinx.coroutines.launch
 fun ProviderSettingsDialog(
     initialConfig: PiProviderConfig,
     hasStoredKeyFor: (PiProvider) -> Boolean,
+    ollamaInstalled: Boolean = false,
+    ollamaServerAlive: Boolean = false,
+    ollamaLocalCount: Int = 0,
+    onOpenOllamaManager: (String) -> Unit = {},
     onSave: (PiProviderConfig, String?) -> Unit,
     onTestConnection: (suspend (PiProviderConfig, String?) -> Result<String>)? = null,
     onDismiss: () -> Unit
@@ -154,6 +158,60 @@ fun ProviderSettingsDialog(
                         )
                     }
                 }
+            }
+
+            // Acceso rápido a descarga y modelos locales de Ollama
+            val isOllama = provider == PiProvider.OLLAMA
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (isOllama) palette.pri.copy(alpha = 0.14f) else palette.bg1)
+                    .border(
+                        1.dp,
+                        if (isOllama) palette.pri else palette.accents.cyan.copy(alpha = 0.40f),
+                        RoundedCornerShape(10.dp)
+                    )
+                    .clickable {
+                        val hintUrl = if (isOllama) baseUrl else PiProvider.OLLAMA.defaultBaseUrl
+                        onOpenOllamaManager(hintUrl)
+                    }
+                    .testTag("provider_ollama_manager_btn")
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = if (ollamaInstalled) {
+                            "🦙 gestionar / buscar modelos Ollama ($ollamaLocalCount listos)"
+                        } else {
+                            "⬇ descargar Ollama y modelos locales"
+                        },
+                        fontFamily = JetBrainsMonoFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.5.sp,
+                        color = if (isOllama) palette.priBright else palette.accents.cyan
+                    )
+                    Text(
+                        text = when {
+                            ollamaServerAlive -> "● servidor :11434 activo · pulsa para buscar/descargar modelos"
+                            ollamaInstalled -> "CLI instalado · pulsa para iniciar servidor y descargar modelos"
+                            else -> "sin instalar · descarga Ollama + modelos directo en el teléfono"
+                        },
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = 10.sp,
+                        color = palette.dim
+                    )
+                }
+                Text(
+                    text = "abrir ▸",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 11.sp,
+                    color = if (isOllama) palette.pri else palette.accents.cyan
+                )
             }
 
             HorizontalDivider(color = palette.border)

@@ -64,6 +64,8 @@ fun LinuxEnvScreen(
     onDeleteRootfs: () -> Unit,
     onBootstrapPackages: () -> Unit,
     onSelfCheckProot: () -> Unit,
+    onOpenOllamaManager: () -> Unit = {},
+    onInstallOllama: () -> Unit = {},
     onCopy: (String, String) -> Unit
 ) {
     val palette = PiTheme.palette
@@ -355,6 +357,68 @@ fun LinuxEnvScreen(
                     color = palette.faint
                 )
             }
+        }
+
+        // Ollama local (descarga del binario y gestión de modelos)
+        EnvCard("▸ ollama local (modelos llm en dispositivo)") {
+            DiagRow(
+                "Binario Ollama",
+                when {
+                    state.ollamaInstallBusy -> "⟳ descargando…"
+                    state.ollamaInstalled -> "✔ instalado${if (state.ollamaCliVersion.isNotBlank()) " (${state.ollamaCliVersion})" else ""}"
+                    else -> "○ sin instalar"
+                },
+                when {
+                    state.ollamaInstallBusy -> palette.accents.amber
+                    state.ollamaInstalled -> palette.accents.green
+                    else -> palette.dim
+                }
+            )
+            DiagRow(
+                "Servidor (${state.ollamaHostUrl})",
+                if (state.ollamaServerAlive) "● activo (${state.ollamaLocalModels.size} modelos)" else "○ apagado",
+                if (state.ollamaServerAlive) palette.accents.green else palette.dim
+            )
+            if (state.ollamaStatusText.isNotBlank()) {
+                Text(
+                    text = state.ollamaStatusText,
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 10.5.sp,
+                    color = if (state.ollamaStatusText.startsWith("✖")) palette.accents.red else palette.accents.cyan
+                )
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                PiActionChip(
+                    label = when {
+                        state.ollamaInstallBusy -> "descargando ollama…"
+                        state.ollamaInstalled -> "↻ actualizar ollama"
+                        else -> "⬇ descargar ollama"
+                    },
+                    fg = if (state.ollamaInstalled) palette.pri else palette.bg0,
+                    bg = if (state.ollamaInstalled) palette.pri.copy(alpha = 0.12f) else palette.pri,
+                    border = palette.pri,
+                    tag = "env_download_ollama_btn",
+                    onClick = { if (!state.ollamaInstallBusy) onInstallOllama() }
+                )
+                PiActionChip(
+                    label = "🦙 buscar / gestionar modelos (${state.ollamaLocalModels.size})",
+                    fg = palette.accents.cyan,
+                    bg = palette.accents.cyan.copy(alpha = 0.12f),
+                    border = palette.accents.cyan.copy(alpha = 0.5f),
+                    tag = "env_ollama_manager_btn",
+                    onClick = onOpenOllamaManager
+                )
+            }
+            Text(
+                text = "Descarga el binario oficial Linux (${diag?.primaryAbi ?: "arm64"}) en /usr/local/bin/ollama, arranca `ollama serve` en :11434 y te deja buscar, descargar y activar modelos al instante.",
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 10.sp,
+                lineHeight = 14.5.sp,
+                color = palette.faint
+            )
         }
 
         // Binds y optimizaciones Android 15
