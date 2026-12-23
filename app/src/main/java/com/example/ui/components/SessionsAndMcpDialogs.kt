@@ -335,6 +335,7 @@ fun McpAndSkillsDialog(
     onAddQuickExtension: (name: String, desc: String, slashCmd: String, actionType: String, payload: String, systemPrompt: String) -> Unit,
     onInstallPiBansos: () -> Unit = {},
     onInstallSampleExtension: () -> Unit,
+    onInstallAgentTeamTemplate: () -> Unit = {},
     onToggleExtension: (String, Boolean) -> Unit,
     onDeleteExtension: (String) -> Unit,
     onReloadExtensions: () -> Unit,
@@ -652,6 +653,21 @@ fun McpAndSkillsDialog(
                     Text("+ instalar extensión de ejemplo (android-check)", fontFamily = JetBrainsMonoFamily, fontSize = 10.5.sp, color = palette.accents.cyan, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
 
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(palette.accents.violet.copy(alpha = 0.10f))
+                        .border(1.dp, palette.accents.violet.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                        .clickable(onClick = onInstallAgentTeamTemplate)
+                        .testTag("ext_team_template_btn")
+                        .padding(vertical = 7.dp, horizontal = 8.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("+ plantilla UI: modo «equipo» + 3 sub-agentes", fontFamily = JetBrainsMonoFamily, fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = palette.accents.violet, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+
                 if (extensions.isEmpty()) {
                     Text(
                         "Sin extensiones instaladas. Importa un .json/.sh/.js/.py o coloca archivos en <workspace>/.pi/extensions/ y usa /reload.",
@@ -681,8 +697,14 @@ fun McpAndSkillsDialog(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            val uiSummary = buildList {
+                                if (ext.ui.modes.isNotEmpty()) add("${ext.ui.modes.size} modo")
+                                if (ext.ui.toolbarButtons.isNotEmpty()) add("${ext.ui.toolbarButtons.size} btn")
+                                if (ext.ui.panels.isNotEmpty()) add("${ext.ui.panels.size} panel")
+                            }.joinToString(" · ")
                             Text(
                                 "${ext.commands.size} cmd · ${ext.tools.size} tool · ${ext.hooks.size} hook" +
+                                    (if (uiSummary.isNotEmpty()) " · $uiSummary" else "") +
                                     if (ext.commands.isNotEmpty()) " (${ext.commands.joinToString(" ") { it.cmd }})" else "",
                                 fontFamily = JetBrainsMonoFamily,
                                 fontSize = 9.5.sp,

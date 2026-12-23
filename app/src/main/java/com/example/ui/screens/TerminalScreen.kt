@@ -75,6 +75,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.engine.PI_COMMANDS
 import com.example.engine.PermDecision
+import com.example.engine.PiExtToolbarButton
 import com.example.engine.PiMode
 import com.example.engine.PiUiState
 import com.example.engine.SlashCommand
@@ -112,6 +113,7 @@ fun TerminalScreen(
     onPermissionDecision: (String, PermDecision) -> Unit,
     onCopy: (String, String) -> Unit,
     onToggleMode: () -> Unit,
+    onOpenModePicker: () -> Unit = onToggleMode,
     onCycleModel: () -> Unit,
     onOpenModelPicker: () -> Unit = onCycleModel,
     onCycleThinking: () -> Unit = {},
@@ -132,6 +134,7 @@ fun TerminalScreen(
     onEditUserMessage: (String, String) -> Unit = { _, _ -> },
     onAnswerQuestion: (String, String) -> Unit = { _, _ -> },
     onExtensionAction: (String) -> Unit = {},
+    onExtensionToolbarClick: (PiExtToolbarButton) -> Unit = {},
     onDismissExtensionWidget: (String, String) -> Unit = { _, _ -> },
     onToggleShowAllEntries: () -> Unit = {},
     showConsoleButton: Boolean,
@@ -355,6 +358,13 @@ fun TerminalScreen(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
+            state.extToolbarButtons.filter { it.placement == "header" }.forEach { btn ->
+                TerminalHeaderChip(
+                    label = "${btn.icon} ${btn.label}".trim(),
+                    tag = "ext_hdr_btn_${btn.id}",
+                    onClick = { onExtensionToolbarClick(btn) }
+                )
+            }
             TerminalHeaderChip(label = "◫", tag = "btn_open_sessions", onClick = onOpenSessions)
             TerminalHeaderChip(label = "⚡", tag = "btn_open_mcp", onClick = onOpenMcp)
             TerminalHeaderChip(label = "＋", tag = "btn_new_session", onClick = onClear)
@@ -851,24 +861,30 @@ fun TerminalScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    val isBuild = state.mode == PiMode.BUILD
-                    val modeColor = if (isBuild) palette.accents.green else palette.accents.amber
+                    val activeExtMode = state.activeExtMode
+                    val modeColor = extAccentColor(state.activeModeAccent, palette)
+                    val modeIcon = activeExtMode?.icon ?: "●"
+                    val subCountSuffix = if (activeExtMode != null && activeExtMode.subagents.isNotEmpty()) {
+                        " · ${activeExtMode.subagents.size}sub"
+                    } else ""
                     Box(
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .clip(RoundedCornerShape(6.dp))
                             .background(modeColor.copy(alpha = 0.12f))
                             .border(1.dp, modeColor.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
-                            .clickable(onClick = onToggleMode)
+                            .clickable(onClick = onOpenModePicker)
                             .testTag("status_mode_pill")
                             .padding(horizontal = 8.dp, vertical = 3.dp)
                     ) {
                         Text(
-                            text = "● ${state.mode.label}",
+                            text = "$modeIcon ${state.activeModeLabel}$subCountSuffix ▾",
                             fontFamily = JetBrainsMonoFamily,
                             fontWeight = FontWeight.Bold,
                             fontSize = 10.5.sp,
-                            color = modeColor
+                            color = modeColor,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                     Box(
@@ -956,6 +972,30 @@ fun TerminalScreen(
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 10.sp,
                                 color = pColor,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                    state.extToolbarButtons.filter { it.placement != "header" }.forEach { btn ->
+                        val bColor = extAccentColor(btn.accent, palette)
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(bColor.copy(alpha = 0.14f))
+                                .border(1.dp, bColor.copy(alpha = 0.48f), RoundedCornerShape(6.dp))
+                                .clickable { onExtensionToolbarClick(btn) }
+                                .testTag("ext_toolbar_btn_${btn.id}")
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "${btn.icon} ${btn.label}".trim(),
+                                fontFamily = JetBrainsMonoFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.sp,
+                                color = bColor,
                                 maxLines = 1,
                                 softWrap = false
                             )

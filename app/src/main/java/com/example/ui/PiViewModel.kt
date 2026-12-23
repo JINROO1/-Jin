@@ -28,7 +28,11 @@ import com.example.engine.PiBansosExtension
 import com.example.engine.PiBansosRelay
 import com.example.engine.PiCheckpointStore
 import com.example.engine.PiExportUtils
+import com.example.engine.PiExtModeDef
+import com.example.engine.PiExtPanelAction
+import com.example.engine.PiExtPanelDef
 import com.example.engine.PiExtStatusPill
+import com.example.engine.PiExtToolbarButton
 import com.example.engine.PiExtWidget
 import com.example.engine.PiExtensionItem
 import com.example.engine.PiExtensionStore
@@ -123,6 +127,9 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     private var pendingQuestionDeferred: CompletableDeferred<String>? = null
     private val runtimeExtPills = linkedMapOf<String, List<PiExtStatusPill>>()
     private val runtimeExtWidgets = linkedMapOf<String, List<PiExtWidget>>()
+    private val runtimeExtModes = linkedMapOf<String, List<PiExtModeDef>>()
+    private val runtimeExtToolbarButtons = linkedMapOf<String, List<PiExtToolbarButton>>()
+    private val runtimeExtPanels = linkedMapOf<String, List<PiExtPanelDef>>()
     private var toastSeq = 0L
     private var historyIndex = -1
 
@@ -205,6 +212,12 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                 extensions = savedExtensions,
                 extStatusPills = savedExtensions.filter { it.enabled }.flatMap { it.ui.statusPills },
                 extWidgets = savedExtensions.filter { it.enabled }.flatMap { it.ui.widgets },
+                extModes = savedExtensions.filter { it.enabled }.flatMap { it.ui.modes },
+                extToolbarButtons = savedExtensions.filter { it.enabled }.flatMap { it.ui.toolbarButtons },
+                extPanels = savedExtensions.filter { it.enabled }.flatMap { it.ui.panels },
+                activeExtModeId = prefs.loadActiveExtModeId()?.takeIf { savedId ->
+                    savedExtensions.filter { it.enabled }.flatMap { it.ui.modes }.any { it.fullId == savedId || it.id == savedId }
+                },
                 skills = savedSkills,
                 alwaysAllowedCommands = savedAlwaysAllowed,
                 tokIn = loadedSession?.tokIn ?: 0,
@@ -997,6 +1010,22 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         showToast("ejemplo instalado: ${item.name} (/audit)", "✔")
     }
 
+    fun installAgentTeamTemplate() {
+        val obj = JSONObject(PiExtensionStore.AGENT_TEAM_TEMPLATE_JSON)
+        val item = extensionStore.parseExtensionJson(obj, defaultSource = "local") ?: return
+        val next = extensionStore.addOrReplaceExtension(item)
+        runtimeExtPills.remove(item.id)
+        runtimeExtWidgets.remove(item.id)
+        runtimeExtModes.remove(item.id)
+        runtimeExtToolbarButtons.remove(item.id)
+        runtimeExtPanels.remove(item.id)
+        _state.update { it.copy(extensions = next) }
+        syncExtensionUi(next)
+        item.ui.modes.firstOrNull()?.let { selectExtensionMode(it.fullId) }
+        PiSoundSynth.chime()
+        showToast("plantilla instalada: modo «equipo» + 3 sub-agentes", "◈")
+    }
+
     fun installPiBansosExtension() {
         if (_state.value.bansosInstallBusy) return
         val distro = _state.value.distro
@@ -1165,6 +1194,9 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         val next = extensionStore.deleteExtension(id)
         runtimeExtPills.remove(id)
         runtimeExtWidgets.remove(id)
+        runtimeExtModes.remove(id)
+        runtimeExtToolbarButtons.remove(id)
+        runtimeExtPanels.remove(id)
         val keyReady = !nextProvider.provider.requiresKey || keyStore.hasKey(nextProvider.provider.key)
         _state.update {
             it.copy(
@@ -1187,31 +1219,71 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun syncExtensionUi(exts: List<PiExtensionItem> = _state.value.extensions) {
-        val enabledIds = exts.filter { it.enabled }.map { it.id }.toSet()
+        val enabled = exts.filter { it.enabled }
+        val enabledIds = enabled.map { it.id }.toSet()
         runtimeExtPills.keys.retainAll(enabledIds)
         runtimeExtWidgets.keys.retainAll(enabledIds)
-        val pills = exts.filter { it.enabled }.flatMap { ext ->
-            runtimeExtPills[ext.id] ?: ext.ui.statusPills
+        runtimeExtModes.keys.retainAll(enabledIds)
+        runtimeExtToolbarButtons.keys.retainAll(enabledIds)
+        runtimeExtPanels.keys.retainAll(enabledIds)
+        val pills = enabled.flatMap { ext -> runtimeExtPills[ext.id] ?: ext.ui.statusPills }
+        val widgets = enabled.flatMap { ext -> runtimeExtWidgets[ext.id] ?: ext.ui.widgets }
+        val modes = enabled.flatMap { ext -> runtimeExtModes[ext.id] ?: ext.ui.modes }
+        val toolbarButtons = enabled.flatMap { ext -> runtimeExtToolbarButtons[ext.id] ?: ext.ui.toolbarButtons }
+        val panels = enabled.flatMap { ext -> runtimeExtPanels[ext.id] ?: ext.ui.panels }
+        val currentModeId = _state.value.activeExtModeId
+        val validModeId = currentModeId?.takeIf { mid -> modes.any { it.fullId == mid || it.id == mid } }
+        if (validModeId != currentModeId) {
+            prefs.saveActiveExtModeId(validModeId)
         }
-        val widgets = exts.filter { it.enabled }.flatMap { ext ->
-            runtimeExtWidgets[ext.id] ?: ext.ui.widgets
+        val currentPanelId = _state.value.activeExtPanelId
+        val validPanelId = currentPanelId?.takeIf { pid -> panels.any { it.fullId == pid || it.id == pid } }
+        _state.update {
+            it.copy(
+                extStatusPills = pills,
+                extWidgets = widgets,
+                extModes = modes,
+                extToolbarButtons = toolbarButtons,
+                extPanels = panels,
+                activeExtModeId = validModeId,
+                activeExtPanelId = validPanelId
+            )
         }
-        _state.update { it.copy(extStatusPills = pills, extWidgets = widgets) }
     }
 
     private fun applyExtensionUiOps(extensionId: String, extensionName: String, ops: ExtUiOps) {
+        if (ops.reloadExtensions) {
+            reloadExtensionsAndContext()
+        }
         if (ops.clearUi) {
             runtimeExtPills.remove(extensionId)
             runtimeExtWidgets.remove(extensionId)
+            runtimeExtModes.remove(extensionId)
+            runtimeExtToolbarButtons.remove(extensionId)
+            runtimeExtPanels.remove(extensionId)
         }
         ops.statusPills?.let { runtimeExtPills[extensionId] = it }
         ops.widgets?.let { runtimeExtWidgets[extensionId] = it }
-        if (ops.clearUi || ops.statusPills != null || ops.widgets != null) {
+        ops.modes?.let { runtimeExtModes[extensionId] = it }
+        ops.toolbarButtons?.let { runtimeExtToolbarButtons[extensionId] = it }
+        ops.panels?.let { runtimeExtPanels[extensionId] = it }
+        if (
+            ops.clearUi || ops.statusPills != null || ops.widgets != null ||
+            ops.modes != null || ops.toolbarButtons != null || ops.panels != null
+        ) {
             syncExtensionUi()
         }
         ops.theme?.let { query ->
             PiThemeId.fromQuery(query)?.let { applyTheme(it) }
         }
+        ops.setMode?.let { target ->
+            when (target.lowercase()) {
+                "build" -> selectBuiltinMode(PiMode.BUILD)
+                "plan" -> selectBuiltinMode(PiMode.PLAN)
+                else -> selectExtensionMode(target)
+            }
+        }
+        ops.openPanel?.let { target -> openExtensionPanel(target) }
         ops.providerOverride?.let { ov ->
             val prov = PiProvider.fromKey(ov.providerKey)
             val prev = _state.value.providerConfig
@@ -1335,14 +1407,160 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleMode() {
-        val next = if (_state.value.mode == PiMode.BUILD) PiMode.PLAN else PiMode.BUILD
-        _state.update { it.copy(mode = next) }
+        val st = _state.value
+        val custom = st.extModes
+        if (custom.isEmpty()) {
+            val next = if (st.mode == PiMode.BUILD) PiMode.PLAN else PiMode.BUILD
+            selectBuiltinMode(next)
+            return
+        }
+        val order = buildList<String> {
+            add("builtin:build")
+            add("builtin:plan")
+            custom.forEach { add("ext:${it.fullId}") }
+        }
+        val currentKey = st.activeExtMode?.let { "ext:${it.fullId}" }
+            ?: if (st.mode == PiMode.BUILD) "builtin:build" else "builtin:plan"
+        val nextKey = order[(order.indexOf(currentKey) + 1) % order.size]
+        when {
+            nextKey == "builtin:build" -> selectBuiltinMode(PiMode.BUILD)
+            nextKey == "builtin:plan" -> selectBuiltinMode(PiMode.PLAN)
+            nextKey.startsWith("ext:") -> selectExtensionMode(nextKey.removePrefix("ext:"))
+        }
+    }
+
+    fun setModePickerOpen(open: Boolean) {
+        _state.update { it.copy(modePickerOpen = open) }
+        if (open) PiSoundSynth.tick()
+    }
+
+    fun selectBuiltinMode(mode: PiMode) {
+        prefs.saveActiveExtModeId(null)
+        _state.update { it.copy(mode = mode, activeExtModeId = null, modePickerOpen = false) }
         PiSoundSynth.tick()
         showToast(
-            if (next == PiMode.PLAN) "modo plan — pide permiso antes de editar/ejecutar"
+            if (mode == PiMode.PLAN) "modo plan — pide permiso antes de editar/ejecutar"
             else "modo build — ejecución ágil",
             "●"
         )
+    }
+
+    fun selectExtensionMode(modeIdOrFullId: String) {
+        val target = _state.value.extModes.firstOrNull {
+            it.fullId == modeIdOrFullId || it.id.equals(modeIdOrFullId, ignoreCase = true) ||
+                it.label.equals(modeIdOrFullId, ignoreCase = true)
+        }
+        if (target == null) {
+            showToast("modo no encontrado: $modeIdOrFullId", "⚠", isWarning = true)
+            return
+        }
+        prefs.saveActiveExtModeId(target.fullId)
+        _state.update { it.copy(activeExtModeId = target.fullId, modePickerOpen = false) }
+        PiSoundSynth.chime()
+        val subHint = if (target.subagents.isNotEmpty()) " (${target.subagents.size} sub-agentes)" else ""
+        showToast("modo ${target.label}$subHint", target.icon)
+    }
+
+    fun openExtensionPanel(panelIdOrFullId: String) {
+        val target = _state.value.extPanels.firstOrNull {
+            it.fullId == panelIdOrFullId || it.id.equals(panelIdOrFullId, ignoreCase = true)
+        }
+        if (target == null) {
+            showToast("panel no encontrado: $panelIdOrFullId", "⚠", isWarning = true)
+            return
+        }
+        _state.update { it.copy(activeExtPanelId = target.fullId) }
+        PiSoundSynth.tick()
+    }
+
+    fun dismissExtensionPanel() {
+        _state.update { it.copy(activeExtPanelId = null) }
+    }
+
+    fun onExtensionToolbarButtonClick(btn: PiExtToolbarButton) {
+        val act = btn.action.trim()
+        when {
+            act.startsWith("mode:", ignoreCase = true) -> {
+                val target = act.substringAfter(':').trim()
+                when (target.lowercase()) {
+                    "build" -> selectBuiltinMode(PiMode.BUILD)
+                    "plan" -> selectBuiltinMode(PiMode.PLAN)
+                    else -> selectExtensionMode(target)
+                }
+            }
+            act.startsWith("panel:", ignoreCase = true) -> {
+                openExtensionPanel(act.substringAfter(':').trim())
+            }
+            else -> submit(act)
+        }
+    }
+
+    fun executeExtensionPanelAction(
+        panel: PiExtPanelDef,
+        action: PiExtPanelAction,
+        fieldValues: Map<String, String>
+    ) {
+        if (action.actionType == "close") {
+            dismissExtensionPanel()
+            return
+        }
+        if (action.closeOnRun) {
+            dismissExtensionPanel()
+        }
+        var resolved = action.target
+        fieldValues.forEach { (k, v) ->
+            resolved = resolved.replace("{{$k}}", v)
+        }
+        when (action.actionType.lowercase()) {
+            "mode" -> {
+                when (resolved.trim().lowercase()) {
+                    "build" -> selectBuiltinMode(PiMode.BUILD)
+                    "plan" -> selectBuiltinMode(PiMode.PLAN)
+                    else -> selectExtensionMode(resolved.trim())
+                }
+            }
+            "command", "prompt" -> {
+                if (resolved.isNotBlank()) submit(resolved)
+            }
+            "shell", "script", "http" -> {
+                val diag = _state.value.envDiagnostics ?: return
+                viewModelScope.launch {
+                    val isLocal = action.actionType != "http"
+                    if (isLocal) {
+                        val verdict = awaitPermission("${panel.extensionName}: ${resolved.take(120)}", isRealShell = true)
+                        if (verdict == PermDecision.DENY) {
+                            appendEntry(TermEntry.SysMsg(uid(), "acción de panel cancelada por el usuario"))
+                            return@launch
+                        }
+                    }
+                    val toolId = uid()
+                    appendEntry(
+                        TermEntry.ToolBlock(
+                            toolId,
+                            if (isLocal) ToolKind.BASH else ToolKind.READ,
+                            "⚡",
+                            panel.title,
+                            action.label,
+                            "running",
+                            BadgeKind.RUN,
+                            rawOutput = "ejecutando panel…",
+                            isOpen = true
+                        )
+                    )
+                    val start = System.currentTimeMillis()
+                    val payload = JSONObject().put("panel", panel.id).put("action", action.id).put("input", resolved)
+                        .apply { fieldValues.forEach { (k, v) -> put(k, v) } }
+                    val res = extensionStore.executeTarget(action.actionType, resolved, payload, diag, _state.value.launchPlan)
+                    val ok = res.isSuccess
+                    val rawOut = res.getOrElse { it.message ?: "error" }
+                    val uiOps = if (ok) extensionStore.parseUiOpsFromOutput(panel.extensionId, panel.extensionName, rawOut) else null
+                    val displayOut = uiOps?.textOutput ?: rawOut
+                    updateToolBlock(toolId, ok, if (ok) "✔ panel" else "✖ error", displayOut, "", System.currentTimeMillis() - start)
+                    if (uiOps != null) applyExtensionUiOps(panel.extensionId, panel.extensionName, uiOps)
+                    if (ok) PiSoundSynth.chime() else PiSoundSynth.err()
+                }
+            }
+        }
     }
 
     private fun isBansosExtensionEnabled(): Boolean =
@@ -2078,6 +2296,21 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         val currentAtts = _state.value.attachments
         val text = (rawOverride ?: _state.value.promptText).trim()
         if (text.isEmpty() && currentAtts.isEmpty()) return
+        if (rawOverride != null) {
+            if (text.startsWith("mode:", ignoreCase = true)) {
+                val target = text.substringAfter(':').trim()
+                when (target.lowercase()) {
+                    "build" -> selectBuiltinMode(PiMode.BUILD)
+                    "plan" -> selectBuiltinMode(PiMode.PLAN)
+                    else -> selectExtensionMode(target)
+                }
+                return
+            }
+            if (text.startsWith("panel:", ignoreCase = true)) {
+                openExtensionPanel(text.substringAfter(':').trim())
+                return
+            }
+        }
         if (_state.value.busy) {
             showToast("pi está trabajando — esc para interrumpir", "⚠", isWarning = true)
             return
@@ -2334,6 +2567,15 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                     setModelPickerOpen(true)
                 } else {
                     selectModelFromPicker(arg.trim())
+                }
+            }
+            "/mode" -> {
+                val target = arg.trim()
+                when (target.lowercase()) {
+                    "" -> setModePickerOpen(true)
+                    "build" -> selectBuiltinMode(PiMode.BUILD)
+                    "plan" -> selectBuiltinMode(PiMode.PLAN)
+                    else -> selectExtensionMode(target)
                 }
             }
             "/thinking" -> {
@@ -2720,9 +2962,13 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
 
         val activeProject = _state.value.activeProject
             ?: withContext(Dispatchers.IO) { projectStore.getActiveProject() }
+        val activeMode = _state.value.activeExtMode
+        val effectiveCfg = if (activeMode != null && activeMode.preferredModel.isNotBlank()) {
+            cfg.copy(model = activeMode.preferredModel)
+        } else cfg
         val historySnapshot = synchronized(conversationHistory) { conversationHistory.toList() }
         val reply = agentClient.runAgentTurn(
-            config = cfg,
+            config = effectiveCfg,
             apiKey = apiKey,
             history = historySnapshot,
             attachments = attachments,
@@ -2739,6 +2985,8 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             checkpointStore = checkpointStore,
             projectName = activeProject.name,
             projectRules = activeProject.chatRules,
+            activeMode = activeMode,
+            readOnlyMode = activeMode?.permissionPolicy == "readonly",
             onEvent = { ev ->
                 when (ev) {
                     is AgentLoopEvent.Status -> updateThink(thinkId, ev.label, false)
@@ -2820,8 +3068,12 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
                 }
             },
             requestPermission = { cmd, isRealShell ->
-                if (_state.value.mode == PiMode.BUILD && !isRealShell) PermDecision.ALLOW
-                else awaitPermission(cmd, isRealShell = isRealShell)
+                when (activeMode?.permissionPolicy) {
+                    "readonly" -> PermDecision.DENY
+                    "allow" -> if (!isRealShell) PermDecision.ALLOW else awaitPermission(cmd, isRealShell = true)
+                    "ask" -> awaitPermission(cmd, isRealShell = isRealShell)
+                    else -> if (_state.value.mode == PiMode.BUILD && !isRealShell) PermDecision.ALLOW else awaitPermission(cmd, isRealShell = isRealShell)
+                }
             },
             requestQuestion = { q, opts -> awaitQuestion(q, opts) }
         )
@@ -2909,6 +3161,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             PaletteAction("open_sessions", "◫", "Sesiones & importar carpeta", "multi") { setSessionsDialogOpen(true) },
             PaletteAction("open_projects", "⌂", "Proyectos del workspace", _state.value.activeProjectName) { setProjectsDialogOpen(true) },
             PaletteAction("open_mcp", "⚡", "Servidores MCP", "/mcp") { setMcpDialogOpen(true, initialTab = 0) },
+            PaletteAction("open_mode", "◈", "Selector de agente / modo", _state.value.activeModeLabel) { setModePickerOpen(true) },
             PaletteAction("open_ext", "⚡", "Extensiones Pi", "/extensions") { setMcpDialogOpen(true, initialTab = 1) },
             PaletteAction(
                 "install_bansos",

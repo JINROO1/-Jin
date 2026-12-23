@@ -54,10 +54,92 @@ data class PiExtWidget(
 )
 
 @Immutable
+data class PiExtSubagentDef(
+    val id: String,
+    val name: String,
+    val role: String = "especialista",
+    val systemPrompt: String = "",
+    val focus: String = "",
+    val model: String = "",
+    val permissionPolicy: String = "inherit", // "inherit" | "allow" | "ask" | "readonly"
+    val execution: String = "on_demand" // "sequential" | "parallel" | "on_demand"
+)
+
+@Immutable
+data class PiExtModeDef(
+    val extensionId: String,
+    val extensionName: String,
+    val id: String,
+    val label: String,
+    val description: String = "",
+    val icon: String = "◈",
+    val accent: String = "violet",
+    val systemPrompt: String = "",
+    val permissionPolicy: String = "ask", // "allow" | "ask" | "readonly"
+    val preferredModel: String = "",
+    val orchestration: String = "delegated", // "single" | "delegated" | "sequential" | "parallel"
+    val subagents: List<PiExtSubagentDef> = emptyList()
+) {
+    val fullId: String get() = "${extensionId}::${id}"
+}
+
+@Immutable
+data class PiExtToolbarButton(
+    val extensionId: String,
+    val id: String,
+    val label: String,
+    val icon: String = "⚡",
+    val accent: String = "cyan",
+    val action: String, // "/cmd" | "mode:<id>" | "panel:<id>" | prompt text
+    val placement: String = "status_bar" // "status_bar" | "header"
+)
+
+@Immutable
+data class PiExtPanelField(
+    val id: String,
+    val label: String,
+    val type: String = "text", // "text" | "textarea" | "toggle" | "select" | "number"
+    val defaultValue: String = "",
+    val placeholder: String = "",
+    val options: List<String> = emptyList(),
+    val required: Boolean = false
+)
+
+@Immutable
+data class PiExtPanelAction(
+    val id: String,
+    val label: String,
+    val accent: String = "green",
+    val actionType: String = "prompt", // "prompt" | "command" | "mode" | "shell" | "script" | "http" | "close"
+    val target: String = "",
+    val closeOnRun: Boolean = true
+)
+
+@Immutable
+data class PiExtPanelDef(
+    val extensionId: String,
+    val extensionName: String,
+    val id: String,
+    val title: String,
+    val subtitle: String = "",
+    val badge: String = "",
+    val accent: String = "pri",
+    val body: String = "",
+    val rows: List<PiExtWidgetRow> = emptyList(),
+    val fields: List<PiExtPanelField> = emptyList(),
+    val actions: List<PiExtPanelAction> = emptyList()
+) {
+    val fullId: String get() = "${extensionId}::${id}"
+}
+
+@Immutable
 data class PiExtUiSpec(
     val statusPills: List<PiExtStatusPill> = emptyList(),
     val widgets: List<PiExtWidget> = emptyList(),
-    val themeId: String? = null
+    val themeId: String? = null,
+    val modes: List<PiExtModeDef> = emptyList(),
+    val toolbarButtons: List<PiExtToolbarButton> = emptyList(),
+    val panels: List<PiExtPanelDef> = emptyList()
 )
 
 data class ExtUiNotify(
@@ -91,8 +173,14 @@ data class ExtUiOps(
     val clearUi: Boolean = false,
     val statusPills: List<PiExtStatusPill>? = null,
     val widgets: List<PiExtWidget>? = null,
+    val modes: List<PiExtModeDef>? = null,
+    val toolbarButtons: List<PiExtToolbarButton>? = null,
+    val panels: List<PiExtPanelDef>? = null,
     val card: ExtUiCardSpec? = null,
-    val providerOverride: ExtUiProviderOverride? = null
+    val providerOverride: ExtUiProviderOverride? = null,
+    val setMode: String? = null,
+    val openPanel: String? = null,
+    val reloadExtensions: Boolean = false
 )
 
 @Immutable
@@ -473,6 +561,14 @@ class PiExtensionStore(private val context: Context) {
             )
         } else null
 
+        val modes = uiObj.optJSONArray("modes")?.let { parseModes(extensionId, extensionName, it) }
+        val toolbarButtons = (uiObj.optJSONArray("toolbar_buttons") ?: uiObj.optJSONArray("toolbarButtons"))
+            ?.let { parseToolbarButtons(extensionId, it) }
+        val panels = uiObj.optJSONArray("panels")?.let { parsePanels(extensionId, extensionName, it) }
+        val setMode = uiObj.optString("set_mode", uiObj.optString("setMode", "")).trim().takeIf { it.isNotEmpty() }
+        val openPanel = uiObj.optString("open_panel", uiObj.optString("openPanel", "")).trim().takeIf { it.isNotEmpty() }
+        val reloadExts = uiObj.optBoolean("reload_extensions", uiObj.optBoolean("reloadExtensions", false))
+
         val textOut = root.optString("text").trim().takeIf { it.isNotEmpty() }
             ?: root.optString("output").trim().takeIf { it.isNotEmpty() }
 
@@ -483,8 +579,14 @@ class PiExtensionStore(private val context: Context) {
             clearUi = clearUi,
             statusPills = pills,
             widgets = widgets,
+            modes = modes,
+            toolbarButtons = toolbarButtons,
+            panels = panels,
             card = card,
-            providerOverride = provOverride
+            providerOverride = provOverride,
+            setMode = setMode,
+            openPanel = openPanel,
+            reloadExtensions = reloadExts
         )
     }
 
@@ -555,13 +657,20 @@ class PiExtensionStore(private val context: Context) {
             }
         }
         val uiObj = obj.optJSONObject("ui")
-        val uiSpec = if (uiObj != null) {
-            PiExtUiSpec(
-                statusPills = parseStatusPills(id, uiObj.optJSONArray("status_pills")),
-                widgets = parseWidgets(id, uiObj.optJSONArray("widgets")),
-                themeId = uiObj.optString("theme").trim().takeIf { it.isNotEmpty() }
-            )
-        } else PiExtUiSpec()
+        val modesArr = uiObj?.optJSONArray("modes") ?: obj.optJSONArray("modes")
+        val toolbarArr = uiObj?.optJSONArray("toolbar_buttons")
+            ?: uiObj?.optJSONArray("toolbarButtons")
+            ?: obj.optJSONArray("toolbar_buttons")
+            ?: obj.optJSONArray("toolbarButtons")
+        val panelsArr = uiObj?.optJSONArray("panels") ?: obj.optJSONArray("panels")
+        val uiSpec = PiExtUiSpec(
+            statusPills = parseStatusPills(id, uiObj?.optJSONArray("status_pills")),
+            widgets = parseWidgets(id, uiObj?.optJSONArray("widgets")),
+            themeId = uiObj?.optString("theme")?.trim()?.takeIf { it.isNotEmpty() },
+            modes = parseModes(id, name, modesArr),
+            toolbarButtons = parseToolbarButtons(id, toolbarArr),
+            panels = parsePanels(id, name, panelsArr)
+        )
 
         return PiExtensionItem(
             id = id,
@@ -655,6 +764,265 @@ class PiExtensionStore(private val context: Context) {
         }
     }
 
+    private fun parseSubagents(arr: JSONArray?): List<PiExtSubagentDef> {
+        if (arr == null) return emptyList()
+        val limit = minOf(arr.length(), MAX_SUBAGENTS_PER_MODE)
+        return buildList {
+            for (i in 0 until limit) {
+                val s = arr.optJSONObject(i) ?: continue
+                val name = s.optString("name").trim()
+                val rawId = s.optString("id").trim()
+                if (name.isEmpty() && rawId.isEmpty()) continue
+                val id = (rawId.ifBlank { name }).lowercase().replace(Regex("[^a-z0-9_-]+"), "_").trim('_').take(32)
+                    .ifBlank { "sub_${i + 1}" }
+                val policy = s.optString("permission_policy", s.optString("permissionPolicy", "inherit")).trim().lowercase()
+                    .takeIf { it in VALID_SUBAGENT_POLICIES } ?: "inherit"
+                val exec = s.optString("execution", "on_demand").trim().lowercase()
+                    .takeIf { it in VALID_EXECUTION_MODES } ?: "on_demand"
+                add(
+                    PiExtSubagentDef(
+                        id = id,
+                        name = name.ifBlank { id },
+                        role = s.optString("role", "especialista").trim().ifBlank { "especialista" },
+                        systemPrompt = s.optString("system_prompt", s.optString("systemPrompt", "")).trim(),
+                        focus = s.optString("focus", "").trim(),
+                        model = s.optString("model", "").trim(),
+                        permissionPolicy = policy,
+                        execution = exec
+                    )
+                )
+            }
+        }
+    }
+
+    private fun parseModes(extensionId: String, extensionName: String, arr: JSONArray?): List<PiExtModeDef> {
+        if (arr == null) return emptyList()
+        val seenIds = mutableSetOf<String>()
+        val limit = minOf(arr.length(), MAX_MODES_PER_EXTENSION)
+        return buildList {
+            for (i in 0 until limit) {
+                val m = arr.optJSONObject(i) ?: continue
+                val label = m.optString("label", m.optString("name", "")).trim()
+                val rawId = m.optString("id").trim()
+                if (label.isEmpty() && rawId.isEmpty()) continue
+                val id = (rawId.ifBlank { label }).lowercase().replace(Regex("[^a-z0-9_-]+"), "_").trim('_').take(32)
+                    .ifBlank { "mode_${i + 1}" }
+                if (!seenIds.add(id)) continue
+                val accent = m.optString("accent", "violet").trim().lowercase()
+                    .takeIf { it in VALID_ACCENTS } ?: "violet"
+                val policy = m.optString("permission_policy", m.optString("permissionPolicy", "ask")).trim().lowercase()
+                    .takeIf { it in VALID_MODE_POLICIES } ?: "ask"
+                val orch = m.optString("orchestration", "delegated").trim().lowercase()
+                    .takeIf { it in VALID_ORCHESTRATIONS } ?: "delegated"
+                add(
+                    PiExtModeDef(
+                        extensionId = extensionId,
+                        extensionName = extensionName,
+                        id = id,
+                        label = label.ifBlank { id }.take(24),
+                        description = m.optString("description", "").trim().take(240),
+                        icon = m.optString("icon", "◈").trim().ifBlank { "◈" }.take(4),
+                        accent = accent,
+                        systemPrompt = m.optString("system_prompt", m.optString("systemPrompt", "")).trim(),
+                        permissionPolicy = policy,
+                        preferredModel = m.optString("preferred_model", m.optString("preferredModel", m.optString("model", ""))).trim(),
+                        orchestration = orch,
+                        subagents = parseSubagents(m.optJSONArray("subagents"))
+                    )
+                )
+            }
+        }
+    }
+
+    private fun parseToolbarButtons(extensionId: String, arr: JSONArray?): List<PiExtToolbarButton> {
+        if (arr == null) return emptyList()
+        val seenIds = mutableSetOf<String>()
+        val limit = minOf(arr.length(), MAX_TOOLBAR_BUTTONS_PER_EXTENSION)
+        return buildList {
+            for (i in 0 until limit) {
+                val b = arr.optJSONObject(i) ?: continue
+                val label = b.optString("label").trim()
+                val action = b.optString("action", b.optString("cmd", "")).trim()
+                if ((label.isEmpty() && b.optString("icon").isBlank()) || action.isEmpty()) continue
+                val id = b.optString("id").trim().ifBlank { "tb_${(label + action).hashCode().toUInt()}" }
+                if (!seenIds.add(id)) continue
+                val accent = b.optString("accent", "cyan").trim().lowercase()
+                    .takeIf { it in VALID_ACCENTS } ?: "cyan"
+                val placement = b.optString("placement", "status_bar").trim().lowercase()
+                    .takeIf { it in setOf("status_bar", "header") } ?: "status_bar"
+                add(
+                    PiExtToolbarButton(
+                        extensionId = extensionId,
+                        id = id,
+                        label = label.take(20),
+                        icon = b.optString("icon", "⚡").trim().ifBlank { "⚡" }.take(4),
+                        accent = accent,
+                        action = action,
+                        placement = placement
+                    )
+                )
+            }
+        }
+    }
+
+    private fun parsePanels(extensionId: String, extensionName: String, arr: JSONArray?): List<PiExtPanelDef> {
+        if (arr == null) return emptyList()
+        val seenIds = mutableSetOf<String>()
+        val limit = minOf(arr.length(), MAX_PANELS_PER_EXTENSION)
+        return buildList {
+            for (i in 0 until limit) {
+                val p = arr.optJSONObject(i) ?: continue
+                val title = p.optString("title", p.optString("name", "")).trim()
+                val rawId = p.optString("id").trim()
+                if (title.isEmpty() && rawId.isEmpty()) continue
+                val id = (rawId.ifBlank { title }).lowercase().replace(Regex("[^a-z0-9_-]+"), "_").trim('_').take(32)
+                    .ifBlank { "panel_${i + 1}" }
+                if (!seenIds.add(id)) continue
+                val accent = p.optString("accent", "pri").trim().lowercase()
+                    .takeIf { it in VALID_ACCENTS } ?: "pri"
+                val fields = buildList {
+                    val fa = p.optJSONArray("fields")
+                    if (fa != null) {
+                        for (j in 0 until minOf(fa.length(), MAX_FIELDS_PER_PANEL)) {
+                            val f = fa.optJSONObject(j) ?: continue
+                            val fid = f.optString("id").trim()
+                            val flabel = f.optString("label", fid).trim()
+                            if (fid.isEmpty()) continue
+                            val ftype = f.optString("type", "text").trim().lowercase()
+                                .takeIf { it in VALID_FIELD_TYPES } ?: "text"
+                            val opts = buildList {
+                                f.optJSONArray("options")?.let { oa ->
+                                    for (k in 0 until oa.length()) {
+                                        val v = oa.optString(k).trim()
+                                        if (v.isNotEmpty()) add(v)
+                                    }
+                                }
+                            }
+                            add(
+                                PiExtPanelField(
+                                    id = fid,
+                                    label = flabel.ifBlank { fid },
+                                    type = ftype,
+                                    defaultValue = f.optString("default", f.optString("default_value", f.optString("defaultValue", ""))),
+                                    placeholder = f.optString("placeholder", ""),
+                                    options = opts,
+                                    required = f.optBoolean("required", false)
+                                )
+                            )
+                        }
+                    }
+                }
+                val actions = buildList {
+                    val aa = p.optJSONArray("actions")
+                    if (aa != null) {
+                        for (j in 0 until minOf(aa.length(), 8)) {
+                            val a = aa.optJSONObject(j) ?: continue
+                            val alabel = a.optString("label").trim()
+                            if (alabel.isEmpty()) continue
+                            val aid = a.optString("id").trim().ifBlank { "act_${j + 1}" }
+                            val atype = a.optString("action_type", a.optString("actionType", a.optString("type", "prompt")))
+                                .trim().lowercase()
+                                .takeIf { it in VALID_PANEL_ACTION_TYPES } ?: "prompt"
+                            val target = a.optString("target", a.optString("payload", a.optString("cmd", ""))).trim()
+                            val aAccent = a.optString("accent", "green").trim().lowercase()
+                                .takeIf { it in VALID_ACCENTS } ?: "green"
+                            add(
+                                PiExtPanelAction(
+                                    id = aid,
+                                    label = alabel.take(28),
+                                    accent = aAccent,
+                                    actionType = atype,
+                                    target = target,
+                                    closeOnRun = a.optBoolean("close_on_run", a.optBoolean("closeOnRun", true))
+                                )
+                            )
+                        }
+                    }
+                }
+                add(
+                    PiExtPanelDef(
+                        extensionId = extensionId,
+                        extensionName = extensionName,
+                        id = id,
+                        title = title.ifBlank { id },
+                        subtitle = p.optString("subtitle", "").trim(),
+                        badge = p.optString("badge", "").trim(),
+                        accent = accent,
+                        body = p.optString("body", "").trim(),
+                        rows = parseWidgetRows(p.optJSONArray("rows")),
+                        fields = fields,
+                        actions = actions
+                    )
+                )
+            }
+        }
+    }
+
+    /** Valida estrictamente un manifiesto JSON de extensión antes de guardarlo o cargarlo. */
+    fun validateManifestJson(rawJson: String, defaultSource: String = "workspace"): Result<PiExtensionItem> {
+        val bytes = rawJson.toByteArray(Charsets.UTF_8)
+        if (bytes.size > 512 * 1024) {
+            return Result.failure(IllegalArgumentException("el manifiesto excede 512 KB"))
+        }
+        val obj = runCatching { JSONObject(rawJson) }.getOrElse {
+            return Result.failure(IllegalArgumentException("JSON inválido: ${it.message}"))
+        }
+        val name = obj.optString("name").trim()
+        if (name.isEmpty()) {
+            return Result.failure(IllegalArgumentException("falta el campo obligatorio 'name'"))
+        }
+        val item = parseExtensionJson(obj, defaultSource = defaultSource)
+            ?: return Result.failure(IllegalArgumentException("no se pudo parsear el manifiesto de extensión"))
+
+        // Detectar ids duplicados o tipos mal declarados
+        val uiObj = obj.optJSONObject("ui")
+        val rawModes = uiObj?.optJSONArray("modes") ?: obj.optJSONArray("modes")
+        if (rawModes != null && rawModes.length() > MAX_MODES_PER_EXTENSION) {
+            return Result.failure(IllegalArgumentException("máximo $MAX_MODES_PER_EXTENSION modos por extensión"))
+        }
+        val rawButtons = uiObj?.optJSONArray("toolbar_buttons") ?: uiObj?.optJSONArray("toolbarButtons")
+            ?: obj.optJSONArray("toolbar_buttons") ?: obj.optJSONArray("toolbarButtons")
+        if (rawButtons != null && rawButtons.length() > MAX_TOOLBAR_BUTTONS_PER_EXTENSION) {
+            return Result.failure(IllegalArgumentException("máximo $MAX_TOOLBAR_BUTTONS_PER_EXTENSION botones de barra por extensión"))
+        }
+        val rawPanels = uiObj?.optJSONArray("panels") ?: obj.optJSONArray("panels")
+        if (rawPanels != null && rawPanels.length() > MAX_PANELS_PER_EXTENSION) {
+            return Result.failure(IllegalArgumentException("máximo $MAX_PANELS_PER_EXTENSION paneles por extensión"))
+        }
+        return Result.success(item)
+    }
+
+    /** Valida y guarda atómicamente un manifiesto en `<workspace>/.pi/extensions/<slug>.json`. */
+    fun saveWorkspaceExtensionManifest(
+        workspaceDir: String,
+        slug: String,
+        rawJson: String
+    ): Result<Pair<File, PiExtensionItem>> {
+        val parsed = validateManifestJson(rawJson, defaultSource = "workspace")
+            .getOrElse { return Result.failure(it) }
+        val safeSlug = slug.lowercase().replace(Regex("[^a-z0-9_-]+"), "_").trim('_').take(40)
+            .ifBlank { parsed.id.removePrefix("ext_").take(32) }
+        if (safeSlug.isBlank()) {
+            return Result.failure(IllegalArgumentException("slug de extensión inválido"))
+        }
+        return runCatching {
+            val dir = File(workspaceDir, ".pi/extensions")
+            if (!dir.exists() && !dir.mkdirs()) {
+                throw IllegalStateException("no se pudo crear .pi/extensions")
+            }
+            val dest = File(dir, "$safeSlug.json")
+            val tmp = File(dir, ".$safeSlug.json.tmp")
+            val canonical = JSONObject(rawJson).toString(2)
+            tmp.writeText(canonical, Charsets.UTF_8)
+            if (!tmp.renameTo(dest)) {
+                dest.writeText(canonical, Charsets.UTF_8)
+                tmp.delete()
+            }
+            addOrReplaceExtension(parsed)
+            dest to parsed
+        }
+    }
+
     private fun toJson(item: PiExtensionItem): JSONObject {
         val cmds = JSONArray()
         item.commands.forEach { c ->
@@ -715,9 +1083,103 @@ class PiExtensionStore(private val context: Context) {
                 )
             }
         }
+        val modesArr = JSONArray().apply {
+            item.ui.modes.forEach { m ->
+                val subsArr = JSONArray().apply {
+                    m.subagents.forEach { s ->
+                        put(
+                            JSONObject()
+                                .put("id", s.id)
+                                .put("name", s.name)
+                                .put("role", s.role)
+                                .put("system_prompt", s.systemPrompt)
+                                .put("focus", s.focus)
+                                .put("model", s.model)
+                                .put("permission_policy", s.permissionPolicy)
+                                .put("execution", s.execution)
+                        )
+                    }
+                }
+                put(
+                    JSONObject()
+                        .put("id", m.id)
+                        .put("label", m.label)
+                        .put("description", m.description)
+                        .put("icon", m.icon)
+                        .put("accent", m.accent)
+                        .put("system_prompt", m.systemPrompt)
+                        .put("permission_policy", m.permissionPolicy)
+                        .put("preferred_model", m.preferredModel)
+                        .put("orchestration", m.orchestration)
+                        .put("subagents", subsArr)
+                )
+            }
+        }
+        val toolbarArr = JSONArray().apply {
+            item.ui.toolbarButtons.forEach { b ->
+                put(
+                    JSONObject()
+                        .put("id", b.id)
+                        .put("label", b.label)
+                        .put("icon", b.icon)
+                        .put("accent", b.accent)
+                        .put("action", b.action)
+                        .put("placement", b.placement)
+                )
+            }
+        }
+        val panelsArr = JSONArray().apply {
+            item.ui.panels.forEach { p ->
+                val rowsArr = JSONArray().apply {
+                    p.rows.forEach { r -> put(JSONObject().put("label", r.label).put("value", r.value).put("accent", r.accent)) }
+                }
+                val fieldsArr = JSONArray().apply {
+                    p.fields.forEach { f ->
+                        put(
+                            JSONObject()
+                                .put("id", f.id)
+                                .put("label", f.label)
+                                .put("type", f.type)
+                                .put("default", f.defaultValue)
+                                .put("placeholder", f.placeholder)
+                                .put("options", JSONArray(f.options))
+                                .put("required", f.required)
+                        )
+                    }
+                }
+                val actsArr = JSONArray().apply {
+                    p.actions.forEach { a ->
+                        put(
+                            JSONObject()
+                                .put("id", a.id)
+                                .put("label", a.label)
+                                .put("accent", a.accent)
+                                .put("action_type", a.actionType)
+                                .put("target", a.target)
+                                .put("close_on_run", a.closeOnRun)
+                        )
+                    }
+                }
+                put(
+                    JSONObject()
+                        .put("id", p.id)
+                        .put("title", p.title)
+                        .put("subtitle", p.subtitle)
+                        .put("badge", p.badge)
+                        .put("accent", p.accent)
+                        .put("body", p.body)
+                        .put("rows", rowsArr)
+                        .put("fields", fieldsArr)
+                        .put("actions", actsArr)
+                )
+            }
+        }
         val uiJson = JSONObject()
             .put("status_pills", pillsArr)
             .put("widgets", widgetsArr)
+            .put("modes", modesArr)
+            .put("toolbar_buttons", toolbarArr)
+            .put("panels", panelsArr)
             .apply { item.ui.themeId?.let { put("theme", it) } }
 
         return JSONObject()
@@ -736,6 +1198,20 @@ class PiExtensionStore(private val context: Context) {
     }
 
     companion object {
+        const val MAX_MODES_PER_EXTENSION = 8
+        const val MAX_SUBAGENTS_PER_MODE = 8
+        const val MAX_TOOLBAR_BUTTONS_PER_EXTENSION = 12
+        const val MAX_PANELS_PER_EXTENSION = 10
+        const val MAX_FIELDS_PER_PANEL = 12
+
+        val VALID_ACCENTS = setOf("pri", "green", "amber", "cyan", "violet", "red", "dim")
+        val VALID_MODE_POLICIES = setOf("allow", "ask", "readonly")
+        val VALID_SUBAGENT_POLICIES = setOf("inherit", "allow", "ask", "readonly")
+        val VALID_EXECUTION_MODES = setOf("sequential", "parallel", "on_demand")
+        val VALID_ORCHESTRATIONS = setOf("single", "delegated", "sequential", "parallel")
+        val VALID_FIELD_TYPES = setOf("text", "textarea", "toggle", "select", "number")
+        val VALID_PANEL_ACTION_TYPES = setOf("prompt", "command", "mode", "shell", "script", "http", "close")
+
         val SAMPLE_MANIFEST_JSON: String = """
             {
               "name": "android-check",
@@ -759,6 +1235,111 @@ class PiExtensionStore(private val context: Context) {
                 }
               ],
               "hooks": []
+            }
+        """.trimIndent()
+
+        val AGENT_TEAM_TEMPLATE_JSON: String = """
+            {
+              "id": "ext_equipo_agentes",
+              "name": "equipo-dev",
+              "version": "1.0.0",
+              "description": "Agrega el modo «equipo» junto a build/plan con 3 sub-agentes coordinados y un panel de lanzamiento.",
+              "ui": {
+                "modes": [
+                  {
+                    "id": "equipo",
+                    "label": "equipo",
+                    "icon": "◈",
+                    "accent": "violet",
+                    "description": "Orquestador que divide tareas entre arquitecto, implementador y revisor.",
+                    "permission_policy": "ask",
+                    "orchestration": "parallel",
+                    "system_prompt": "Eres el líder técnico del equipo. Divide cada tarea compleja en subtareas claras, delega análisis y verificación a tus sub-agentes usando spawn_subagent o spawn_subagent_batch, y sintetiza el resultado final.",
+                    "subagents": [
+                      {
+                        "id": "arquitecto",
+                        "name": "Arquitecto",
+                        "role": "diseño y exploración",
+                        "focus": "estructura de módulos y contratos",
+                        "permission_policy": "readonly",
+                        "execution": "parallel",
+                        "system_prompt": "Analiza la arquitectura y localiza los archivos exactos implicados. No edites archivos; entrega un plan concreto."
+                      },
+                      {
+                        "id": "implementador",
+                        "name": "Implementador",
+                        "role": "código y pruebas",
+                        "focus": "cambios mínimos y limpios",
+                        "permission_policy": "ask",
+                        "execution": "sequential",
+                        "system_prompt": "Aplica cambios precisos siguiendo las convenciones existentes del repositorio."
+                      },
+                      {
+                        "id": "revisor",
+                        "name": "Revisor",
+                        "role": "QA y seguridad",
+                        "focus": "bugs, casos borde y regresiones",
+                        "permission_policy": "readonly",
+                        "execution": "parallel",
+                        "system_prompt": "Revisa cambios, diffs y riesgos de seguridad o rendimiento. Solo lectura."
+                      }
+                    ]
+                  }
+                ],
+                "toolbar_buttons": [
+                  {
+                    "id": "tb_equipo_panel",
+                    "icon": "◈",
+                    "label": "equipo",
+                    "accent": "violet",
+                    "action": "panel:lanzar_equipo",
+                    "placement": "status_bar"
+                  }
+                ],
+                "panels": [
+                  {
+                    "id": "lanzar_equipo",
+                    "title": "Lanzar equipo de sub-agentes",
+                    "subtitle": "Activa el modo equipo y asigna el objetivo",
+                    "badge": "3 sub-agentes",
+                    "accent": "violet",
+                    "fields": [
+                      {
+                        "id": "objetivo",
+                        "label": "Objetivo",
+                        "type": "textarea",
+                        "placeholder": "Describe qué quieres construir o revisar…",
+                        "required": true
+                      },
+                      {
+                        "id": "estrategia",
+                        "label": "Estrategia",
+                        "type": "select",
+                        "default": "paralela",
+                        "options": ["paralela", "secuencial", "solo revisión"]
+                      }
+                    ],
+                    "actions": [
+                      {
+                        "id": "run_team",
+                        "label": "iniciar equipo",
+                        "accent": "violet",
+                        "action_type": "prompt",
+                        "target": "[Modo equipo · estrategia {{estrategia}}] {{objetivo}}",
+                        "close_on_run": true
+                      },
+                      {
+                        "id": "only_switch",
+                        "label": "solo activar modo",
+                        "accent": "cyan",
+                        "action_type": "mode",
+                        "target": "equipo",
+                        "close_on_run": true
+                      }
+                    ]
+                  }
+                ]
+              }
             }
         """.trimIndent()
     }

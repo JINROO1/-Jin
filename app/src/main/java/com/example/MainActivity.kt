@@ -78,7 +78,9 @@ import com.example.ui.components.AmbientAuroraAndParticles
 import com.example.ui.components.BansosRelayDialog
 import com.example.ui.components.CommandPaletteOverlay
 import com.example.ui.components.DesignConsolePanel
+import com.example.ui.components.ExtensionPanelDialog
 import com.example.ui.components.McpAndSkillsDialog
+import com.example.ui.components.ModePickerDialog
 import com.example.ui.components.ModelPickerDialog
 import com.example.ui.components.ProjectsDialog
 import com.example.ui.components.ProviderSettingsDialog
@@ -298,6 +300,7 @@ private fun PiTerminalAppShell(
                                 onPermissionDecision = vm::resolvePermission,
                                 onCopy = vm::copyToClipboard,
                                 onToggleMode = vm::toggleMode,
+                                onOpenModePicker = { vm.setModePickerOpen(true) },
                                 onCycleModel = vm::cycleModel,
                                 onOpenModelPicker = { vm.setModelPickerOpen(true) },
                                 onCycleThinking = vm::cycleThinking,
@@ -322,6 +325,7 @@ private fun PiTerminalAppShell(
                                 onEditUserMessage = vm::editUserMessage,
                                 onAnswerQuestion = vm::answerQuestion,
                                 onExtensionAction = vm::submit,
+                                onExtensionToolbarClick = vm::onExtensionToolbarButtonClick,
                                 onDismissExtensionWidget = vm::dismissExtensionWidget,
                                 onToggleShowAllEntries = vm::toggleShowAllChatEntries,
                                 showConsoleButton = !isWide
@@ -480,6 +484,7 @@ private fun PiTerminalAppShell(
                 onAddQuickExtension = vm::addQuickExtension,
                 onInstallPiBansos = vm::installPiBansosExtension,
                 onInstallSampleExtension = vm::installSampleExtension,
+                onInstallAgentTeamTemplate = vm::installAgentTeamTemplate,
                 onToggleExtension = vm::toggleExtension,
                 onDeleteExtension = vm::deleteExtension,
                 onReloadExtensions = vm::reloadExtensionsAndContext,
@@ -548,6 +553,28 @@ private fun PiTerminalAppShell(
                 onUseUrl = vm::useBansosRelayUrl,
                 onRemoveUrl = vm::removeBansosRelayUrl,
                 onDismiss = { vm.setBansosRelayDialogOpen(false) }
+            )
+        }
+
+        // Selector de agente / modo (build, plan + modos declarativos de extensiones)
+        if (state.modePickerOpen) {
+            ModePickerDialog(
+                builtinMode = state.mode,
+                activeExtModeId = state.activeExtModeId,
+                extModes = state.extModes,
+                onSelectBuiltin = vm::selectBuiltinMode,
+                onSelectExtMode = vm::selectExtensionMode,
+                onOpenExtensions = { vm.setMcpDialogOpen(true, initialTab = 1) },
+                onDismiss = { vm.setModePickerOpen(false) }
+            )
+        }
+
+        // Panel/formulario declarativo abierto por una extensión
+        state.activeExtPanel?.let { panel ->
+            ExtensionPanelDialog(
+                panel = panel,
+                onExecuteAction = vm::executeExtensionPanelAction,
+                onDismiss = vm::dismissExtensionPanel
             )
         }
 

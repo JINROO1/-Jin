@@ -73,4 +73,14 @@ class PiPreferences(context: Context) {
     fun saveActiveSessionId(id: String) {
         prefs.edit().putString("active_session_id", id).apply()
     }
+
+    fun loadActiveExtModeId(): String? =
+        prefs.getString("active_ext_mode_id", null)?.takeIf { it.isNotBlank() }
+
+    fun saveActiveExtModeId(fullId: String?) {
+        val ed = prefs.edit()
+        if (fullId.isNullOrBlank()) ed.remove("active_ext_mode_id")
+        else ed.putString("active_ext_mode_id", fullId)
+        ed.apply()
+    }
 }

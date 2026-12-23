@@ -251,7 +251,8 @@ fun ComponentsScreen(
                 StatusBadge("+9 −2", BadgeKind.DIFF)
                 StatusBadge("plan", BadgeKind.INFO)
             }
-            val modeColor = if (state.mode == PiMode.BUILD) p.accents.green else p.accents.amber
+            val modeColor = com.example.ui.components.extAccentColor(state.activeModeAccent, p)
+            val modeIcon = state.activeExtMode?.icon ?: "●"
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Box(
                     modifier = Modifier
@@ -262,9 +263,9 @@ fun ComponentsScreen(
                         .clickable(onClick = onToggleMode)
                         .padding(horizontal = 10.dp, vertical = 5.dp)
                 ) {
-                    Text("● ${state.mode.label}", fontFamily = JetBrainsMonoFamily, fontWeight = FontWeight.Bold, fontSize = 11.5.sp, color = modeColor)
+                    Text("$modeIcon ${state.activeModeLabel}", fontFamily = JetBrainsMonoFamily, fontWeight = FontWeight.Bold, fontSize = 11.5.sp, color = modeColor)
                 }
-                Text("← clicable, alterna plan/build", fontFamily = JetBrainsMonoFamily, fontSize = 10.5.sp, color = p.faint)
+                Text("← clicable, alterna modos activos", fontFamily = JetBrainsMonoFamily, fontSize = 10.5.sp, color = p.faint)
             }
         }
 

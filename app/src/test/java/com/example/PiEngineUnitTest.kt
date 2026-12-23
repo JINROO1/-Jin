@@ -476,4 +476,17 @@ class PiEngineUnitTest {
         assertEquals(entries.size, showAll.entries.size)
         assertEquals(0, showAll.totalHidden)
     }
+
+    @Test
+    fun declarativeUiExtensions_templateAndConstantsAreValid() {
+        val raw = com.example.engine.PiExtensionStore.AGENT_TEAM_TEMPLATE_JSON
+        assertTrue(raw.contains("\"name\": \"equipo-dev\""))
+        assertTrue(raw.contains("\"modes\""))
+        assertTrue(raw.contains("\"subagents\""))
+        assertTrue(raw.contains("\"toolbar_buttons\""))
+        assertTrue(raw.contains("\"panels\""))
+        assertTrue("readonly" in com.example.engine.PiExtensionStore.VALID_MODE_POLICIES)
+        assertTrue("parallel" in com.example.engine.PiExtensionStore.VALID_ORCHESTRATIONS)
+        assertTrue(com.example.engine.PI_COMMANDS.any { it.cmd == "/mode" })
+    }
 }

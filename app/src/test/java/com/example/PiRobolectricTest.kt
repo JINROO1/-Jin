@@ -672,4 +672,70 @@ class PiRobolectricTest {
         sessionStore.deleteSession(sB)
         projectStore.deleteProject(projB.id)
     }
+
+    @Test
+    fun declarativeUiExtensions_modesSubagentsPanelsAndReload() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val store = com.example.engine.PiExtensionStore(app)
+        val tmpWorkspace = java.io.File(app.filesDir, "test_ws_ext_ui").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+
+        // Validación estricta de manifiestos
+        assertTrue(store.validateManifestJson("{invalid").isFailure)
+        assertTrue(store.validateManifestJson("""{"description":"sin nombre"}""").isFailure)
+
+        val saved = store.saveWorkspaceExtensionManifest(
+            workspaceDir = tmpWorkspace.absolutePath,
+            slug = "equipo-custom",
+            rawJson = com.example.engine.PiExtensionStore.AGENT_TEAM_TEMPLATE_JSON
+        ).getOrThrow()
+        assertTrue(saved.first.exists())
+        assertEquals(1, saved.second.ui.modes.size)
+        assertEquals(3, saved.second.ui.modes.first().subagents.size)
+        assertEquals(1, saved.second.ui.toolbarButtons.size)
+        assertEquals(1, saved.second.ui.panels.size)
+
+        // parseUiOpsFromOutput soporta set_mode, open_panel y reload_extensions
+        val uiOps = store.parseUiOpsFromOutput(
+            "ext_equipo_agentes",
+            "equipo-dev",
+            """{"text":"ok","ui":{"set_mode":"equipo","open_panel":"lanzar_equipo","reload_extensions":true}}"""
+        )
+        assertNotNull(uiOps)
+        assertEquals("equipo", uiOps?.setMode)
+        assertEquals("lanzar_equipo", uiOps?.openPanel)
+        assertTrue(uiOps?.reloadExtensions == true)
+
+        val vm = PiViewModel(app)
+        vm.installAgentTeamTemplate()
+        assertTrue(vm.state.value.extModes.any { it.id == "equipo" && it.subagents.size == 3 })
+        assertEquals("equipo", vm.state.value.activeModeLabel)
+
+        // toggleMode cicla build -> plan -> equipo -> build
+        vm.selectBuiltinMode(com.example.engine.PiMode.BUILD)
+        assertEquals("build", vm.state.value.activeModeLabel)
+        vm.toggleMode()
+        assertEquals("plan", vm.state.value.activeModeLabel)
+        vm.toggleMode()
+        assertEquals("equipo", vm.state.value.activeModeLabel)
+        vm.toggleMode()
+        assertEquals("build", vm.state.value.activeModeLabel)
+
+        // Botón de barra abre el panel declarativo y acción mode cambia al modo equipo
+        val btn = vm.state.value.extToolbarButtons.first { it.id == "tb_equipo_panel" }
+        vm.onExtensionToolbarButtonClick(btn)
+        assertEquals("lanzar_equipo", vm.state.value.activeExtPanel?.id)
+
+        val panel = vm.state.value.activeExtPanel!!
+        val switchAction = panel.actions.first { it.id == "only_switch" }
+        vm.executeExtensionPanelAction(panel, switchAction, emptyMap())
+        assertEquals(null, vm.state.value.activeExtPanel)
+        assertEquals("equipo", vm.state.value.activeModeLabel)
+
+        // Limpieza
+        vm.deleteExtension("ext_equipo_agentes")
+        tmpWorkspace.deleteRecursively()
+    }
 }

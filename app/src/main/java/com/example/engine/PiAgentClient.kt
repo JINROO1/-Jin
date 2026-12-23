@@ -1,6 +1,9 @@
 package com.example.engine
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.Call
@@ -120,7 +123,9 @@ class PiAgentClient(
         extensionTools: List<PiExtensionToolDef>,
         activeExtensions: List<PiExtensionItem>,
         projectName: String = "",
-        projectRules: String = ""
+        projectRules: String = "",
+        activeMode: PiExtModeDef? = null,
+        readOnlyMode: Boolean = false
     ): String = buildString {
         appendLine("Eres pi, un agente de ingeniería de software que opera dentro de Android.")
         appendLine("Responde en español salvo que el usuario pida otro idioma, de forma directa y concisa.")
@@ -134,9 +139,32 @@ class PiAgentClient(
             if (extensionTools.isNotEmpty()) add("${extensionTools.size} extensiones: ${extensionTools.joinToString { it.exposedName }}")
         }
         appendLine(
-            "Herramientas: list_files, find_files, read_file, edit_file, multi_edit, write_file, delete_file, move_file, grep_search, web_search, web_fetch, run_shell, env_info, todo_write, ask_user, git_status, git_diff, git_log, git_commit, git_branch, spawn_subagent" +
+            "Herramientas: list_files, find_files, read_file, edit_file, multi_edit, write_file, delete_file, move_file, grep_search, web_search, web_fetch, run_shell, env_info, todo_write, ask_user, git_status, git_diff, git_log, git_commit, git_branch, spawn_subagent, spawn_subagent_batch, create_extension, reload_extensions" +
                 if (extraSummary.isNotEmpty()) ", más ${extraSummary.joinToString("; ")}" else "."
         )
+        appendLine()
+        appendLine("Extensiones UI declarativas (sin recompilar la app):")
+        appendLine("Puedes crear o actualizar extensiones que modifiquen la interfaz usando `create_extension(slug, manifest_json)` (se guardan en `.pi/extensions/<slug>.json` y se recargan al instante).")
+        appendLine("Bloques UI soportados dentro de `\"ui\"`: `modes` (nuevos agentes en el selector build/plan con `id,label,icon,accent,description,permission_policy[allow|ask|readonly],orchestration[single|delegated|sequential|parallel],system_prompt,subagents[{id,name,role,focus,model,permission_policy,execution,system_prompt}]`), `toolbar_buttons` (`id,icon,label,accent,action,placement[status_bar|header]`), `panels` (formularios con `fields[text|textarea|toggle|select|number]` y `actions[prompt|command|mode|shell|script|http|close]` usando `{{field_id}}`), `status_pills`, `widgets`. Accents válidos: `pri,green,amber,cyan,violet,red,dim`.")
+        if (activeMode != null) {
+            appendLine()
+            appendLine("Modo activo de extensión: ${activeMode.icon} ${activeMode.label} (id=${activeMode.id}, orquestación=${activeMode.orchestration}, permisos=${activeMode.permissionPolicy})")
+            if (activeMode.description.isNotBlank()) appendLine("Descripción: ${activeMode.description}")
+            if (activeMode.systemPrompt.isNotBlank()) appendLine("Instrucciones del modo:\n${activeMode.systemPrompt}")
+            if (activeMode.subagents.isNotEmpty()) {
+                appendLine("Equipo de sub-agentes disponible para este modo:")
+                activeMode.subagents.forEach { s ->
+                    val modelHint = if (s.model.isNotBlank()) ", modelo=${s.model}" else ""
+                    val focusHint = if (s.focus.isNotBlank()) ", foco=${s.focus}" else ""
+                    appendLine("- profile=\"${s.id}\" (${s.name} · ${s.role}; ejecución=${s.execution}, permisos=${s.permissionPolicy}$modelHint$focusHint): ${s.systemPrompt.take(180)}")
+                }
+                appendLine("Usa `spawn_subagent(profile, task, focus)` para delegar a un perfil específico o `spawn_subagent_batch(tasks)` para lanzar hasta 4 sub-agentes en paralelo.")
+            }
+        }
+        if (readOnlyMode) {
+            appendLine()
+            appendLine("Restricción de seguridad: estás en modo SOLO LECTURA. No intentes modificar, crear ni eliminar archivos.")
+        }
         if (activeSkills.isNotEmpty()) {
             appendLine()
             appendLine("Skills activas:")
@@ -257,8 +285,61 @@ class PiAgentClient(
         put(fnTool("git_commit", "Hace git add -A && git commit -m en el workspace.", JSONObject().put("message", strProp("Mensaje del commit")), listOf("message")))
         put(fnTool("git_branch", "Lista ramas Git o crea/cambia a una rama en el workspace.", JSONObject().put("action", strProp("list | create | checkout")).put("name", strProp("Nombre de rama para create/checkout"))))
         if (allowSubagent) {
-            put(fnTool("spawn_subagent", "Lanza un sub-agente aislado (profundidad máx. 1) para investigar archivos, ejecutar búsquedas o resumir una subtarea antes de responder.", JSONObject().put("task", strProp("Objetivo concreto del sub-agente")).put("focus", strProp("Ruta o foco opcional")), listOf("task")))
+            put(
+                fnTool(
+                    "spawn_subagent",
+                    "Lanza un sub-agente aislado (profundidad máx. 1) para investigar archivos, implementar o revisar una subtarea. Opcionalmente indica 'profile' para usar un sub-agente declarado por el modo activo.",
+                    JSONObject()
+                        .put("task", strProp("Objetivo concreto del sub-agente"))
+                        .put("focus", strProp("Ruta o foco opcional"))
+                        .put("profile", strProp("ID o nombre del perfil de sub-agente del modo activo (opcional)")),
+                    listOf("task")
+                )
+            )
+            put(
+                fnTool(
+                    "spawn_subagent_batch",
+                    "Lanza entre 1 y 4 sub-agentes aislados EN PARALELO (profundidad máx. 1) para coordinar análisis, revisión o tareas independientes y recibir todos sus resultados juntos.",
+                    JSONObject().put(
+                        "tasks",
+                        JSONObject()
+                            .put("type", "array")
+                            .put("description", "Lista de subtareas (máx. 4)")
+                            .put(
+                                "items",
+                                JSONObject()
+                                    .put("type", "object")
+                                    .put(
+                                        "properties",
+                                        JSONObject()
+                                            .put("profile", strProp("ID o nombre del perfil de sub-agente opcional"))
+                                            .put("task", strProp("Objetivo concreto"))
+                                            .put("focus", strProp("Ruta o foco opcional"))
+                                    )
+                                    .put("required", JSONArray(listOf("task")))
+                            )
+                    ),
+                    listOf("tasks")
+                )
+            )
         }
+        put(
+            fnTool(
+                "create_extension",
+                "Crea o actualiza una extensión declarativa en `.pi/extensions/<slug>.json`, la valida y recarga la interfaz al instante (nuevos modos en el selector build/plan, sub-agentes, botones de barra, paneles con formularios, widgets, comandos y herramientas).",
+                JSONObject()
+                    .put("slug", strProp("Identificador de archivo sin extensión (ej: equipo_qa)"))
+                    .put("manifest_json", strProp("JSON completo del manifiesto de extensión Pi")),
+                listOf("slug", "manifest_json")
+            )
+        )
+        put(
+            fnTool(
+                "reload_extensions",
+                "Re-escanea `<workspace>/.pi/extensions/` y recarga inmediatamente los modos, botones, paneles y comandos en la interfaz.",
+                JSONObject()
+            )
+        )
         mcpTools.forEach { t ->
             val params = runCatching { JSONObject(t.inputSchemaJson) }.getOrElse {
                 JSONObject().put("type", "object").put("properties", JSONObject())
@@ -326,6 +407,8 @@ class PiAgentClient(
         allowSubagent: Boolean = true,
         projectName: String = "",
         projectRules: String = "",
+        activeMode: PiExtModeDef? = null,
+        readOnlyMode: Boolean = false,
         onEvent: suspend (AgentLoopEvent) -> Unit,
         requestPermission: suspend (command: String, isRealShell: Boolean) -> PermDecision,
         requestQuestion: suspend (question: String, options: List<String>) -> String = { _, _ -> "" }
@@ -340,11 +423,14 @@ class PiAgentClient(
             return null
         }
 
+        val effectiveReadOnly = readOnlyMode || activeMode?.permissionPolicy == "readonly"
         val extTools = activeExtensions.flatMap { it.tools }
         val systemPrompt = buildSystemPrompt(
             config, diag, backend, distro, activeSkills, mcpTools, extTools, activeExtensions,
             projectName = projectName,
-            projectRules = projectRules
+            projectRules = projectRules,
+            activeMode = activeMode,
+            readOnlyMode = effectiveReadOnly
         )
         val mcpMap = mcpTools.associateBy { it.exposedName }
         val extToolMap = extTools.associateBy { it.exposedName }
@@ -354,13 +440,15 @@ class PiAgentClient(
             runAnthropicStreamingLoop(
                 config, apiKey, url, systemPrompt, history, attachments, activeSkills, mcpTools, mcpMap,
                 extTools, extToolMap, activeExtensions, extensionStore, serverMap, mcpClient,
-                diag, backend, distro, launchPlan, checkpointStore, allowSubagent, onEvent, requestPermission, requestQuestion
+                diag, backend, distro, launchPlan, checkpointStore, allowSubagent,
+                activeMode, effectiveReadOnly, onEvent, requestPermission, requestQuestion
             )
         } else {
             runOpenAiStreamingLoop(
                 config, apiKey, url, systemPrompt, history, attachments, activeSkills, mcpTools, mcpMap,
                 extTools, extToolMap, activeExtensions, extensionStore, serverMap, mcpClient,
-                diag, backend, distro, launchPlan, checkpointStore, allowSubagent, onEvent, requestPermission, requestQuestion
+                diag, backend, distro, launchPlan, checkpointStore, allowSubagent,
+                activeMode, effectiveReadOnly, onEvent, requestPermission, requestQuestion
             )
         }
     }
@@ -423,6 +511,8 @@ class PiAgentClient(
         launchPlan: LaunchPlan?,
         checkpointStore: PiCheckpointStore?,
         allowSubagent: Boolean,
+        activeMode: PiExtModeDef?,
+        readOnlyMode: Boolean,
         onEvent: suspend (AgentLoopEvent) -> Unit,
         requestPermission: suspend (String, Boolean) -> PermDecision,
         requestQuestion: suspend (String, List<String>) -> String
@@ -556,7 +646,7 @@ class PiAgentClient(
                 val resultStr = executeToolCall(
                     call, config, apiKey, activeSkills, mcpTools, diag, backend, distro, launchPlan,
                     mcpMap, extToolMap, activeExtensions, extensionStore, serverMap, mcpClient,
-                    checkpointStore, allowSubagent, onEvent, requestPermission, requestQuestion
+                    checkpointStore, allowSubagent, activeMode, readOnlyMode, onEvent, requestPermission, requestQuestion
                 )
                 toolExchanges += AgentToolExchange(call.name, call.argumentsJson.take(180), resultStr.take(360), call.id)
                 resultsArr.put(JSONObject().put("type", "tool_result").put("tool_use_id", call.id).put("content", resultStr))
@@ -809,6 +899,8 @@ class PiAgentClient(
         launchPlan: LaunchPlan?,
         checkpointStore: PiCheckpointStore?,
         allowSubagent: Boolean,
+        activeMode: PiExtModeDef?,
+        readOnlyMode: Boolean,
         onEvent: suspend (AgentLoopEvent) -> Unit,
         requestPermission: suspend (String, Boolean) -> PermDecision,
         requestQuestion: suspend (String, List<String>) -> String
@@ -938,7 +1030,7 @@ class PiAgentClient(
                 val resultStr = executeToolCall(
                     call, config, apiKey, activeSkills, mcpTools, diag, backend, distro, launchPlan,
                     mcpMap, extToolMap, activeExtensions, extensionStore, serverMap, mcpClient,
-                    checkpointStore, allowSubagent, onEvent, requestPermission, requestQuestion
+                    checkpointStore, allowSubagent, activeMode, readOnlyMode, onEvent, requestPermission, requestQuestion
                 )
                 toolExchanges += AgentToolExchange(call.name, call.argumentsJson.take(180), resultStr.take(360), call.id)
                 messages.put(JSONObject().put("role", "tool").put("tool_call_id", call.id).put("content", resultStr))
@@ -1111,6 +1203,8 @@ class PiAgentClient(
         mcpClient: PiMcpClient,
         checkpointStore: PiCheckpointStore?,
         allowSubagent: Boolean,
+        activeMode: PiExtModeDef?,
+        readOnlyMode: Boolean,
         onEvent: suspend (AgentLoopEvent) -> Unit,
         requestPermission: suspend (String, Boolean) -> PermDecision,
         requestQuestion: suspend (String, List<String>) -> String
@@ -1119,6 +1213,11 @@ class PiAgentClient(
         val start = System.currentTimeMillis()
         val mcpDef = mcpMap[call.name]
         val extTool = extToolMap[call.name]
+
+        // En modo solo lectura bloquear herramientas que modifican el workspace o ejecutan cambios
+        if (readOnlyMode && call.name in setOf("write_file", "edit_file", "multi_edit", "delete_file", "move_file", "git_commit", "create_extension")) {
+            return JSONObject().put("ok", false).put("error", "readonly_mode_active: ${call.name} bloqueado").toString()
+        }
 
         // Hooks before_tool_call de extensiones activas
         if (extensionStore != null) {
@@ -1129,18 +1228,85 @@ class PiAgentClient(
             }
         }
 
-        // Sub-agente aislado (profundidad máxima 1)
-        if (call.name == "spawn_subagent") {
-            if (!allowSubagent) {
-                return JSONObject().put("ok", false).put("error", "subagent_depth_limit_reached").toString()
+        // Autoría directa de extensiones UI declarativas
+        if (call.name == "create_extension") {
+            if (extensionStore == null) {
+                return JSONObject().put("ok", false).put("error", "extension_store_unavailable").toString()
             }
-            val task = args.optString("task").trim()
-            val focus = args.optString("focus").trim()
-            if (task.isEmpty()) return JSONObject().put("ok", false).put("error", "task requerida").toString()
-            val subPrompt = if (focus.isNotEmpty()) "$task\nFoco: $focus" else task
-            onEvent(AgentLoopEvent.ToolStarted(call.id, "subagent", task.take(80), ToolKind.READ))
+            val slug = args.optString("slug").trim()
+            val manifestJson = args.optString("manifest_json").trim()
+            if (slug.isEmpty() || manifestJson.isEmpty()) {
+                return JSONObject().put("ok", false).put("error", "slug y manifest_json son requeridos").toString()
+            }
+            onEvent(AgentLoopEvent.ToolStarted(call.id, "create_extension", slug, ToolKind.EDIT))
+            val saved = extensionStore.saveWorkspaceExtensionManifest(diag.workspaceDir, slug, manifestJson)
+            val ok = saved.isSuccess
+            val summary = if (ok) {
+                val (file, ext) = saved.getOrThrow()
+                onEvent(
+                    AgentLoopEvent.ExtensionUiOpsEvent(
+                        ext.id,
+                        ext.name,
+                        ExtUiOps(
+                            notify = ExtUiNotify("extensión «${ext.name}» creada y recargada", "⚡"),
+                            reloadExtensions = true
+                        )
+                    )
+                )
+                "Guardada en ${file.relativeTo(java.io.File(diag.workspaceDir)).path}\n" +
+                    "modos=${ext.ui.modes.size}, botones=${ext.ui.toolbarButtons.size}, paneles=${ext.ui.panels.size}, comandos=${ext.commands.size}, tools=${ext.tools.size}"
+            } else {
+                saved.exceptionOrNull()?.message ?: "error validando manifiesto"
+            }
+            onEvent(AgentLoopEvent.ToolFinished(call.id, "create_extension", ok, if (ok) "✔ ext UI" else "✖ inválida", summary, durationMs = System.currentTimeMillis() - start))
+            return JSONObject().put("ok", ok).put(if (ok) "result" else "error", summary).toString()
+        }
+
+        if (call.name == "reload_extensions") {
+            onEvent(AgentLoopEvent.ToolStarted(call.id, "reload_extensions", ".pi/extensions", ToolKind.READ))
+            onEvent(
+                AgentLoopEvent.ExtensionUiOpsEvent(
+                    "system",
+                    "extensiones",
+                    ExtUiOps(notify = ExtUiNotify("extensiones recargadas", "↻"), reloadExtensions = true)
+                )
+            )
+            onEvent(AgentLoopEvent.ToolFinished(call.id, "reload_extensions", true, "✔ reload", "Recarga de extensiones solicitada.", durationMs = System.currentTimeMillis() - start))
+            return JSONObject().put("ok", true).put("result", "Extensiones recargadas desde .pi/extensions/").toString()
+        }
+
+        // Helper interno para ejecutar un sub-agente aislado respetando perfil declarado por el modo activo
+        suspend fun runProfiledSubagent(task: String, focusArg: String, profileQuery: String, labelPrefix: String): Pair<Boolean, String> {
+            val profile = if (profileQuery.isNotBlank() && activeMode != null) {
+                activeMode.subagents.firstOrNull {
+                    it.id.equals(profileQuery, ignoreCase = true) || it.name.equals(profileQuery, ignoreCase = true)
+                }
+            } else null
+            val effectiveFocus = focusArg.ifBlank { profile?.focus.orEmpty() }
+            val subModel = profile?.model?.takeIf { it.isNotBlank() } ?: config.model
+            val subPromptExtra = buildString {
+                if (profile != null) {
+                    appendLine("Perfil de sub-agente: ${profile.name} (${profile.role}).")
+                    if (profile.systemPrompt.isNotBlank()) appendLine(profile.systemPrompt)
+                }
+                if (config.customSystemPrompt.isNotBlank()) appendLine(config.customSystemPrompt)
+            }.trim()
+            val subConfig = config.copy(model = subModel, customSystemPrompt = subPromptExtra)
+            val subReadOnly = when (profile?.permissionPolicy) {
+                "readonly" -> true
+                "allow", "ask" -> false
+                else -> readOnlyMode
+            }
+            val subPerm: suspend (String, Boolean) -> PermDecision = { cmd, isRealShell ->
+                when (profile?.permissionPolicy) {
+                    "readonly" -> PermDecision.DENY
+                    "allow" -> if (!isRealShell) PermDecision.ALLOW else requestPermission(cmd, true)
+                    else -> requestPermission(cmd, isRealShell)
+                }
+            }
+            val subPrompt = if (effectiveFocus.isNotEmpty()) "$task\nFoco: $effectiveFocus" else task
             val subReply = PiAgentClient(okHttp).runAgentTurn(
-                config = config,
+                config = subConfig,
                 apiKey = apiKey,
                 history = listOf(AgentConversationMessage("user", "Subtarea (responde de forma breve y factual):\n$subPrompt")),
                 attachments = emptyList(),
@@ -1156,19 +1322,75 @@ class PiAgentClient(
                 activeExtensions = activeExtensions,
                 extensionStore = extensionStore,
                 allowSubagent = false,
+                readOnlyMode = subReadOnly,
                 onEvent = { ev ->
                     when (ev) {
                         is AgentLoopEvent.Usage -> onEvent(ev)
-                        is AgentLoopEvent.Status -> onEvent(AgentLoopEvent.Status("subagent · ${ev.label}"))
+                        is AgentLoopEvent.Status -> onEvent(AgentLoopEvent.Status("$labelPrefix · ${ev.label}"))
                         else -> Unit
                     }
                 },
-                requestPermission = requestPermission
+                requestPermission = subPerm
             )
-            val ok = subReply != null
-            val out = subReply?.content ?: "(sub-agente sin respuesta)"
-            onEvent(AgentLoopEvent.ToolFinished(call.id, "subagent", ok, if (ok) "✔ subagent" else "✖ err", out, durationMs = System.currentTimeMillis() - start))
-            return JSONObject().put("ok", ok).put("result", out.take(4000)).toString()
+            return (subReply != null) to (subReply?.content ?: "(sub-agente sin respuesta)")
+        }
+
+        // Sub-agente aislado (profundidad máxima 1)
+        if (call.name == "spawn_subagent") {
+            if (!allowSubagent) {
+                return JSONObject().put("ok", false).put("error", "subagent_depth_limit_reached").toString()
+            }
+            val task = args.optString("task").trim()
+            val focus = args.optString("focus").trim()
+            val profileQuery = args.optString("profile").trim()
+            if (task.isEmpty()) return JSONObject().put("ok", false).put("error", "task requerida").toString()
+            val tag = if (profileQuery.isNotBlank()) "sub:$profileQuery" else "subagent"
+            onEvent(AgentLoopEvent.ToolStarted(call.id, tag, task.take(80), ToolKind.READ))
+            val (ok, out) = runProfiledSubagent(task, focus, profileQuery, tag)
+            onEvent(AgentLoopEvent.ToolFinished(call.id, tag, ok, if (ok) "✔ $tag" else "✖ err", out, durationMs = System.currentTimeMillis() - start))
+            return JSONObject().put("ok", ok).put("profile", profileQuery).put("result", out.take(4000)).toString()
+        }
+
+        // Lote paralelo de sub-agentes (profundidad máxima 1, máx. 4 simultáneos)
+        if (call.name == "spawn_subagent_batch") {
+            if (!allowSubagent) {
+                return JSONObject().put("ok", false).put("error", "subagent_depth_limit_reached").toString()
+            }
+            val tasksArr = args.optJSONArray("tasks")
+            if (tasksArr == null || tasksArr.length() == 0) {
+                return JSONObject().put("ok", false).put("error", "tasks requerido").toString()
+            }
+            val specs = buildList {
+                for (i in 0 until minOf(tasksArr.length(), 4)) {
+                    val obj = tasksArr.optJSONObject(i) ?: continue
+                    val t = obj.optString("task").trim()
+                    if (t.isNotEmpty()) {
+                        add(Triple(obj.optString("profile").trim(), t, obj.optString("focus").trim()))
+                    }
+                }
+            }
+            if (specs.isEmpty()) return JSONObject().put("ok", false).put("error", "ninguna tarea válida").toString()
+            onEvent(AgentLoopEvent.ToolStarted(call.id, "subagents×${specs.size}", specs.joinToString { it.first.ifBlank { it.second.take(18) } }, ToolKind.READ))
+            val results = coroutineScope {
+                specs.mapIndexed { idx, (prof, task, focus) ->
+                    async {
+                        val lbl = prof.ifBlank { "sub${idx + 1}" }
+                        val (ok, out) = runProfiledSubagent(task, focus, prof, "sub:$lbl")
+                        Triple(lbl, ok, out)
+                    }
+                }.awaitAll()
+            }
+            val allOk = results.all { it.second }
+            val combined = results.joinToString("\n\n") { (lbl, ok, out) ->
+                "### [$lbl] ${if (ok) "✔" else "✖"}\n${out.take(2500)}"
+            }
+            val jsonArr = JSONArray().apply {
+                results.forEach { (lbl, ok, out) ->
+                    put(JSONObject().put("profile", lbl).put("ok", ok).put("result", out.take(2500)))
+                }
+            }
+            onEvent(AgentLoopEvent.ToolFinished(call.id, "subagents×${specs.size}", allOk, if (allOk) "✔ ${results.size} subs" else "⚠ parcial", combined, durationMs = System.currentTimeMillis() - start))
+            return JSONObject().put("ok", allOk).put("results", jsonArr).toString()
         }
 
         // Herramienta registrada por una Extensión Pi

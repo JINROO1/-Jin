@@ -340,6 +340,12 @@ data class PiUiState(
     val extensions: List<PiExtensionItem> = emptyList(),
     val extStatusPills: List<PiExtStatusPill> = emptyList(),
     val extWidgets: List<PiExtWidget> = emptyList(),
+    val extModes: List<PiExtModeDef> = emptyList(),
+    val extToolbarButtons: List<PiExtToolbarButton> = emptyList(),
+    val extPanels: List<PiExtPanelDef> = emptyList(),
+    val activeExtModeId: String? = null,
+    val modePickerOpen: Boolean = false,
+    val activeExtPanelId: String? = null,
     val bansosInstallBusy: Boolean = false,
     val bansosInstallStatus: String = "",
     val modelPickerOpen: Boolean = false,
@@ -361,6 +367,14 @@ data class PiUiState(
     val alwaysAllowedCommands: Set<String> = emptySet(),
     val unreadMessages: Boolean = false
 ) {
+    val activeExtMode: PiExtModeDef?
+        get() = activeExtModeId?.let { id -> extModes.firstOrNull { it.fullId == id || it.id == id } }
+    val activeModeLabel: String
+        get() = activeExtMode?.label ?: mode.label
+    val activeModeAccent: String
+        get() = activeExtMode?.accent ?: if (mode == PiMode.BUILD) "green" else "amber"
+    val activeExtPanel: PiExtPanelDef?
+        get() = activeExtPanelId?.let { id -> extPanels.firstOrNull { it.fullId == id || it.id == id } }
     val activeProject: WorkspaceProject?
         get() = workspaceProjects.firstOrNull { it.id == activeProjectId }
     val activeProjectName: String
@@ -387,6 +401,7 @@ val PI_COMMANDS = listOf(
     SlashCommand("/projects", "selecciona, crea, edita o elimina proyectos del workspace"),
     SlashCommand("/name", "renombra la sesión actual", true),
     SlashCommand("/model", "cambia o lista el modelo activo", true),
+    SlashCommand("/mode", "selector de agente/modo (build, plan y extensiones)", true),
     SlashCommand("/thinking", "ajusta nivel de razonamiento (off · low · medium · high)", true),
     SlashCommand("/provider", "configura proveedor LLM y API key (BYOK)"),
     SlashCommand("/settings", "abre los ajustes del agente y proveedor"),
