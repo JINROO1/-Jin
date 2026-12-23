@@ -1,12 +1,16 @@
 package com.example
 
+import android.app.Application
 import android.content.Context
+import android.content.Intent
+import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import com.example.engine.AgentConversationMessage
 import com.example.engine.AgentToolExchange
 import com.example.engine.BadgeKind
 import com.example.engine.DiffLine
 import com.example.engine.DiffLineKind
+import com.example.engine.PiBackgroundService
 import com.example.engine.PiCheckpointStore
 import com.example.engine.PiExtensionStore
 import com.example.engine.PiKeyStore
@@ -16,6 +20,9 @@ import com.example.engine.PiSessionStore
 import com.example.engine.PiSkillsStore
 import com.example.engine.TermEntry
 import com.example.engine.ToolKind
+import com.example.ui.PiViewModel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -24,7 +31,9 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import java.io.File
 
@@ -247,5 +256,38 @@ class PiRobolectricTest {
         )
         ks.saveProviderConfig(cfg)
         assertEquals("high", ks.loadProviderConfig().thinkingLevel)
+    }
+
+    @Test
+    fun backgroundService_handlesImmediateStopWithoutCrashing() {
+        val ctx = appContext()
+        PiBackgroundService.updateStatus(ctx, "Agente Pi")
+        PiBackgroundService.stop(ctx)
+
+        val controller = Robolectric.buildService(
+            PiBackgroundService::class.java,
+            Intent(ctx, PiBackgroundService::class.java).apply {
+                action = PiBackgroundService.ACTION_START_OR_UPDATE
+                putExtra(PiBackgroundService.EXTRA_STATUS, "Agente Pi")
+            }
+        )
+        controller.create().startCommand(0, 1).destroy()
+    }
+
+    @Test
+    fun viewModel_submitWithoutApiKey_showsErrorWithoutCrashing() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = PiViewModel(app)
+        vm.submit("hola pi")
+        var waits = 0
+        while (vm.state.value.busy && waits < 80) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            delay(25)
+            waits++
+        }
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(vm.state.value.busy)
+        assertTrue(vm.state.value.entries.any { it is TermEntry.UserMsg && it.text == "hola pi" })
+        assertTrue(vm.state.value.entries.any { it is TermEntry.SysMsg && it.isError })
     }
 }

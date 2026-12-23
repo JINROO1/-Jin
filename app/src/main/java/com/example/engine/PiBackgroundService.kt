@@ -30,27 +30,48 @@ class PiBackgroundService : Service() {
 
         private var onStopRequestedListener: (() -> Unit)? = null
 
+        @Volatile
+        private var startDispatched: Boolean = false
+
+        @Volatile
+        private var isForegroundRunning: Boolean = false
+
+        @Volatile
+        private var stopPending: Boolean = false
+
         fun setStopListener(listener: (() -> Unit)?) {
             onStopRequestedListener = listener
         }
 
         fun updateStatus(context: Context, statusText: String) {
             runCatching {
+                stopPending = false
                 val intent = Intent(context, PiBackgroundService::class.java).apply {
                     action = ACTION_START_OR_UPDATE
                     putExtra(EXTRA_STATUS, statusText)
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startDispatched = true
                     context.startForegroundService(intent)
                 } else {
                     context.startService(intent)
                 }
+            }.onFailure {
+                startDispatched = false
             }
         }
 
         fun stop(context: Context) {
             runCatching {
-                context.stopService(Intent(context, PiBackgroundService::class.java))
+                stopPending = true
+                if (isForegroundRunning || !startDispatched) {
+                    startDispatched = false
+                    isForegroundRunning = false
+                    context.stopService(Intent(context, PiBackgroundService::class.java))
+                }
+                // Si startForegroundService acaba de dispararse y onStartCommand aún no corre,
+                // NO llamamos stopService todavía: onStartCommand llamará startForeground() primero
+                // y luego stopSelf(), evitando ForegroundServiceDidNotStartInTimeException.
             }
         }
     }
@@ -63,10 +84,13 @@ class PiBackgroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startDispatched = false
         if (intent?.action == ACTION_STOP) {
             onStopRequestedListener?.invoke()
+            isForegroundRunning = false
+            stopPending = false
             releaseWakeLock()
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             stopSelf()
             return START_NOT_STICKY
         }
@@ -74,16 +98,38 @@ class PiBackgroundService : Service() {
         val status = intent?.getStringExtra(EXTRA_STATUS)?.takeIf { it.isNotBlank() }
             ?: "Sesión activa en segundo plano"
         val notification = buildNotification(status)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(NOTIF_ID, notification)
+        val fgStarted = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIF_ID, notification)
+            }
+            true
+        }.getOrElse {
+            runCatching {
+                startForeground(NOTIF_ID, notification)
+                true
+            }.getOrDefault(false)
         }
+
+        if (!fgStarted || stopPending) {
+            isForegroundRunning = false
+            stopPending = false
+            releaseWakeLock()
+            if (fgStarted) runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        isForegroundRunning = true
         acquireWakeLock()
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        isForegroundRunning = false
+        startDispatched = false
+        stopPending = false
         releaseWakeLock()
         super.onDestroy()
     }

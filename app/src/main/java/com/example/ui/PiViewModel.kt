@@ -1168,11 +1168,16 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
 
         activeJob = viewModelScope.launch {
             try {
-                if (text.startsWith("/") && currentAtts.isEmpty()) handleSlashCommand(text)
-                else {
-                    PiBackgroundService.updateStatus(getApplication(), "Agente Pi (${_state.value.activeModel})…")
+                if (text.startsWith("/") && currentAtts.isEmpty()) {
+                    handleSlashCommand(text)
+                } else {
                     handleRealAgentTurn(text.ifBlank { "Analiza los archivos/imágenes adjuntos." }, currentAtts)
                 }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                appendEntry(TermEntry.SysMsg(uid(), "error inesperado: ${t.message ?: t.javaClass.simpleName}", isError = true))
+                PiSoundSynth.err()
             } finally {
                 pendingPermId = null
                 pendingPermDeferred = null
@@ -1608,10 +1613,24 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
             compactSessionInternal(auto = true)
         }
         val cfg = _state.value.providerConfig
-        val apiKey = keyStore.loadApiKey(cfg.provider.key)
-        val diag = _state.value.envDiagnostics ?: AndroidLinuxEnv.inspect(getApplication(), _state.value.distro)
+        val url = cfg.baseUrl.trim().ifBlank { cfg.provider.defaultBaseUrl }
+        val apiKey = withContext(Dispatchers.IO) { runCatching { keyStore.loadApiKey(cfg.provider.key) }.getOrDefault("") }
+        if (!url.startsWith("https://") && !url.startsWith("http://")) {
+            appendEntry(TermEntry.SysMsg(uid(), "URL base inválida: debe iniciar con http:// o https://", isError = true))
+            PiSoundSynth.err()
+            return
+        }
+        if (cfg.provider.requiresKey && apiKey.isBlank()) {
+            appendEntry(TermEntry.SysMsg(uid(), "Falta la API key de ${cfg.provider.label}. Configúrala con /provider (botón API) o elige Ollama local.", isError = true))
+            PiSoundSynth.err()
+            showToast("configura tu API key en «API»", "⚠", isWarning = true)
+            return
+        }
+
+        val diag = _state.value.envDiagnostics ?: withContext(Dispatchers.IO) { AndroidLinuxEnv.inspect(getApplication(), _state.value.distro) }
         conversationHistory.add(AgentConversationMessage("user", userText))
-        persistCurrentSession()
+        withContext(Dispatchers.IO) { persistCurrentSession() }
+        PiBackgroundService.updateStatus(getApplication(), "Agente Pi (${_state.value.activeModel})…")
 
         val thinkId = uid()
         appendEntry(TermEntry.ThinkLine(id = thinkId, label = "conectando (SSE) con ${cfg.provider.label}…", done = false))

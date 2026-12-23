@@ -22,7 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
@@ -88,6 +88,7 @@ import com.example.ui.components.ToolBlockCard
 import com.example.ui.components.rememberCrtFlickerAlpha
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.PiTheme
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 @Composable
@@ -135,16 +136,28 @@ fun TerminalScreen(
     }
 
     LaunchedEffect(state.entries.size) {
-        if (state.entries.isNotEmpty() && isNearBottom) {
-            listState.animateScrollToItem(state.entries.lastIndex)
+        val last = state.entries.lastIndex
+        if (last >= 0 && isNearBottom) {
+            try {
+                listState.animateScrollToItem(last)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+            }
         }
     }
 
     LaunchedEffect(imeVisible) {
         if (imeVisible) {
             runCatching { inputBringIntoView.bringIntoView() }
-            if (state.entries.isNotEmpty()) {
-                listState.animateScrollToItem(state.entries.lastIndex)
+            val last = state.entries.lastIndex
+            if (last >= 0) {
+                try {
+                    listState.animateScrollToItem(last)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                }
             }
         }
     }
@@ -267,7 +280,7 @@ fun TerminalScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         val lastAgentId = state.entries.lastOrNull { it is TermEntry.AgentMsg }?.id
-                        items(state.entries, key = { it.id }) { entry ->
+                        itemsIndexed(state.entries, key = { idx, item -> "${idx}_${item.id}" }) { _, entry ->
                             when (entry) {
                                 is TermEntry.Banner -> PiBannerView(entry)
                                 is TermEntry.UserMsg -> UserMessageRow(
