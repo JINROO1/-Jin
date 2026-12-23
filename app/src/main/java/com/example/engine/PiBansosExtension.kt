@@ -160,8 +160,8 @@ object PiBansosExtension {
               echo "ERROR: pi-bansos requiere Node.js >= 22 (detectado: ${'$'}(node -v 2>/dev/null || echo ninguno))"
               exit 11
             fi
-            echo "[2/4] Instalando bansos-router globalmente con npm..."
-            npm install -g --no-audit --no-fund bansos-router
+            echo "[2/4] Instalando bansos-router globalmente con npm (reintentos habilitados)..."
+            npm install -g --no-audit --no-fund --fetch-retries=5 --fetch-retry-mintimeout=3000 --fetch-retry-maxtimeout=20000 bansos-router
             command -v bansos >/dev/null 2>&1 || { echo "ERROR: comando bansos no encontrado tras npm install -g bansos-router"; exit 12; }
             echo "[3/4] Verificando CLI bansos..."
             bansos --version 2>/dev/null || bansos --help >/dev/null 2>&1 || true
@@ -202,7 +202,7 @@ object PiBansosExtension {
             if [ "${'$'}NEED_NODE22" = "1" ]; then
               echo "[2/4] Instalando Node.js 22.x (NodeSource / binario oficial)..."
               apt-get -o APT::Sandbox::User=root -o DPkg::Lock::Timeout=60 remove -y npm nodejs libnode-dev 2>/dev/null || true
-              if curl -fsSL https://deb.nodesource.com/setup_22.x | bash -; then
+              if curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://deb.nodesource.com/setup_22.x | bash -; then
                 apt-get -o APT::Sandbox::User=root -o DPkg::Lock::Timeout=60 install -y --no-install-recommends nodejs || true
               fi
               NODE_MAJ=${'$'}(node -p "parseInt(process.versions.node.split('.')[0], 10)" 2>/dev/null || echo 0)
@@ -213,8 +213,8 @@ object PiBansosExtension {
                   x86_64|amd64) NARCH="x64" ;;
                   *) NARCH="arm64" ;;
                 esac
-                echo "[2/4] Descargando binario oficial Node.js v22.14.0 (${'$'}NARCH)..."
-                curl -fsSL "https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-${'$'}NARCH.tar.xz" -o /tmp/node22.tar.xz
+                echo "[2/4] Descargando binario oficial Node.js v22.14.0 (${'$'}NARCH, reanudable)..."
+                curl -fSL --retry 5 --retry-delay 2 --retry-all-errors -C - "https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-${'$'}NARCH.tar.xz" -o /tmp/node22.tar.xz
                 tar -xJf /tmp/node22.tar.xz -C /usr/local --strip-components=1
                 rm -f /tmp/node22.tar.xz
               fi
@@ -225,8 +225,8 @@ object PiBansosExtension {
               echo "ERROR: pi-bansos requiere Node.js >= 22 (detectado: ${'$'}(node -v 2>/dev/null || echo ninguno))"
               exit 11
             fi
-            echo "[3/4] Instalando bansos-router globalmente con npm..."
-            npm install -g --no-audit --no-fund bansos-router
+            echo "[3/4] Instalando bansos-router globalmente con npm (reintentos habilitados)..."
+            npm install -g --no-audit --no-fund --fetch-retries=5 --fetch-retry-mintimeout=3000 --fetch-retry-maxtimeout=20000 bansos-router
             command -v bansos >/dev/null 2>&1 || { echo "ERROR: comando bansos no encontrado tras npm install -g bansos-router"; exit 12; }
             echo "[4/4] Verificando CLI bansos..."
             bansos --version 2>/dev/null || bansos --help >/dev/null 2>&1 || true

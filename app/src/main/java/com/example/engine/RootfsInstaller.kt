@@ -98,48 +98,35 @@ object RootfsInstaller {
         onProgress: (String) -> Unit
     ): InstallResult = withContext(Dispatchers.IO) {
         onProgress("conectando ($label · $arch)…")
-        val tempFile = File(context.cacheDir, "rootfs_${arch}.pkg")
+        val urlHash = (url.hashCode() and 0x7FFFFFFF).toString(16)
+        val pkgFile = File(context.cacheDir, "rootfs_${arch}_$urlHash.pkg")
         try {
-            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 15_000
-                readTimeout = 90_000
-                instanceFollowRedirects = true
-            }
-            if (conn.responseCode !in 200..299) {
+            val dl = ResumableDownloader.downloadFileResumable(
+                url = url,
+                destFile = pkgFile,
+                maxRetries = 5,
+                minExpectedBytes = 64 * 1024L,
+                onProgress = { prog ->
+                    onProgress("descargando $label ($arch) · ${prog.statusText}")
+                }
+            )
+            if (!dl.ok) {
                 return@withContext InstallResult(
                     ok = false,
-                    message = "HTTP ${conn.responseCode} descargando $label ($arch)"
+                    message = "error descargando $label ($arch): ${dl.error ?: "fallo de red"}"
                 )
             }
-            val total = conn.contentLengthLong
-            conn.inputStream.use { input ->
-                FileOutputStream(tempFile).use { out ->
-                    val buf = ByteArray(16 * 1024)
-                    var readTotal = 0L
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        out.write(buf, 0, n)
-                        readTotal += n
-                        if (total > 0) {
-                            val pct = ((readTotal * 100) / total).toInt().coerceIn(0, 100)
-                            onProgress("descargando $label ($arch · $pct%)…")
-                        } else {
-                            onProgress("descargando $label ($arch · ${readTotal / 1024} KB)…")
-                        }
-                    }
-                }
-            }
-            conn.disconnect()
             onProgress("extrayendo $label en ${targetDir.name}…")
-            BufferedInputStream(tempFile.inputStream(), 32 * 1024).use { bis ->
+            val extractRes = BufferedInputStream(pkgFile.inputStream(), 32 * 1024).use { bis ->
                 val compression = detectCompression(bis, url)
                 extractTarStream(bis, compression = compression, targetDir = targetDir, onProgress = onProgress)
             }
+            if (extractRes.ok) {
+                pkgFile.delete()
+            }
+            extractRes
         } catch (e: Exception) {
             InstallResult(ok = false, message = "error instalando $label: ${e.message}")
-        } finally {
-            tempFile.delete()
         }
     }
 

@@ -1,6 +1,7 @@
 package com.example.engine
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -104,67 +105,93 @@ object PiWebFetcher {
         return false
     }
 
+    fun validatePublicUrlAndResolve(rawUrl: String): String? {
+        validatePublicUrl(rawUrl)?.let { return it }
+        val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return "URL inválida"
+        val resolved = runCatching { InetAddress.getAllByName(uri.host) }.getOrNull()
+            ?: return "no se pudo resolver DNS para ${uri.host}"
+        if (resolved.any { isBlockedAddress(it) }) {
+            return "la IP resuelta pertenece a una red privada/local (SSRF bloqueado)"
+        }
+        return null
+    }
+
     suspend fun fetch(rawUrl: String): FetchResult = withContext(Dispatchers.IO) {
         var currentUrl = rawUrl.trim()
-        repeat(4) {
-            val validationError = validatePublicUrl(currentUrl)
-            if (validationError != null) {
-                return@withContext FetchResult(ok = false, url = currentUrl, error = validationError)
-            }
-            val uri = URI(currentUrl)
-            val resolved = runCatching { InetAddress.getAllByName(uri.host) }.getOrNull()
-                ?: return@withContext FetchResult(ok = false, url = currentUrl, error = "no se pudo resolver DNS para ${uri.host}")
-            if (resolved.any { isBlockedAddress(it) }) {
-                return@withContext FetchResult(ok = false, url = currentUrl, error = "la IP resuelta pertenece a una red privada/local (SSRF bloqueado)")
-            }
+        var redirects = 0
+        var lastError = "error de red"
 
-            val req = Request.Builder()
-                .url(currentUrl)
-                .header("User-Agent", "PiTerminal-Android/1.0")
-                .header("Accept", "text/html,application/json,text/plain,text/markdown;q=0.9,*/*;q=0.5")
-                .build()
-
-            try {
-                client.newCall(req).execute().use { resp ->
-                    if (resp.code in 301..308) {
-                        val loc = resp.header("Location") ?: return@withContext FetchResult(
-                            ok = false, url = currentUrl, statusCode = resp.code, error = "redirección sin cabecera Location"
-                        )
-                        currentUrl = runCatching { uri.resolve(loc).toString() }.getOrElse { loc }
-                        return@use
-                    }
-                    val ct = resp.header("Content-Type").orEmpty()
-                    val stream = resp.body?.byteStream() ?: return@withContext FetchResult(
-                        ok = resp.isSuccessful, url = currentUrl, statusCode = resp.code, contentType = ct, body = ""
-                    )
-                    val buf = ByteArray(8192)
-                    val out = java.io.ByteArrayOutputStream()
-                    var total = 0
-                    while (total < MAX_BYTES) {
-                        val n = stream.read(buf, 0, minOf(buf.size, MAX_BYTES - total))
-                        if (n <= 0) break
-                        out.write(buf, 0, n)
-                        total += n
-                    }
-                    val rawText = out.toString(Charsets.UTF_8.name())
-                    val cleaned = if (ct.contains("html", ignoreCase = true)) stripHtml(rawText) else rawText
-                    val clipped = if (cleaned.length > MAX_OUTPUT_CHARS) {
-                        cleaned.take(MAX_OUTPUT_CHARS) + "\n…[contenido truncado a $MAX_OUTPUT_CHARS caracteres]"
-                    } else cleaned
-                    return@withContext FetchResult(
-                        ok = resp.isSuccessful,
-                        url = currentUrl,
-                        statusCode = resp.code,
-                        contentType = ct,
-                        body = clipped,
-                        error = if (resp.isSuccessful) null else "HTTP ${resp.code}"
-                    )
+        for (attempt in 1..3) {
+            var shouldRetry = false
+            while (redirects < 4) {
+                val ssrfError = validatePublicUrlAndResolve(currentUrl)
+                if (ssrfError != null) {
+                    return@withContext FetchResult(ok = false, url = currentUrl, error = ssrfError)
                 }
-            } catch (e: Exception) {
-                return@withContext FetchResult(ok = false, url = currentUrl, error = e.message ?: "error de red")
+                val uri = URI(currentUrl)
+                val req = Request.Builder()
+                    .url(currentUrl)
+                    .header("User-Agent", "PiTerminal-Android/1.0")
+                    .header("Accept", "text/html,application/json,text/plain,text/markdown;q=0.9,*/*;q=0.5")
+                    .build()
+
+                try {
+                    client.newCall(req).execute().use { resp ->
+                        if (resp.code in 301..308) {
+                            val loc = resp.header("Location") ?: return@withContext FetchResult(
+                                ok = false, url = currentUrl, statusCode = resp.code, error = "redirección sin cabecera Location"
+                            )
+                            currentUrl = runCatching { uri.resolve(loc).toString() }.getOrElse { loc }
+                            redirects++
+                            return@use
+                        }
+                        if (ResumableDownloader.isRetryableHttpCode(resp.code) && attempt < 3) {
+                            lastError = "HTTP ${resp.code}"
+                            shouldRetry = true
+                            return@use
+                        }
+                        val ct = resp.header("Content-Type").orEmpty()
+                        val stream = resp.body?.byteStream() ?: return@withContext FetchResult(
+                            ok = resp.isSuccessful, url = currentUrl, statusCode = resp.code, contentType = ct, body = ""
+                        )
+                        val buf = ByteArray(8192)
+                        val out = java.io.ByteArrayOutputStream()
+                        var total = 0
+                        while (total < MAX_BYTES) {
+                            val n = stream.read(buf, 0, minOf(buf.size, MAX_BYTES - total))
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            total += n
+                        }
+                        val rawText = out.toString(Charsets.UTF_8.name())
+                        val cleaned = if (ct.contains("html", ignoreCase = true)) stripHtml(rawText) else rawText
+                        val clipped = if (cleaned.length > MAX_OUTPUT_CHARS) {
+                            cleaned.take(MAX_OUTPUT_CHARS) + "\n…[contenido truncado a $MAX_OUTPUT_CHARS caracteres]"
+                        } else cleaned
+                        return@withContext FetchResult(
+                            ok = resp.isSuccessful,
+                            url = currentUrl,
+                            statusCode = resp.code,
+                            contentType = ct,
+                            body = clipped,
+                            error = if (resp.isSuccessful) null else "HTTP ${resp.code}"
+                        )
+                    }
+                    if (shouldRetry) break
+                } catch (e: Exception) {
+                    lastError = e.message ?: "error de red"
+                    if (attempt < 3) {
+                        shouldRetry = true
+                        break
+                    }
+                    return@withContext FetchResult(ok = false, url = currentUrl, error = lastError)
+                }
             }
+            if (!shouldRetry) break
+            delay(ResumableDownloader.computeRetryDelayMs(attempt - 1))
         }
-        FetchResult(ok = false, url = currentUrl, error = "demasiadas redirecciones")
+        if (redirects >= 4) FetchResult(ok = false, url = currentUrl, error = "demasiadas redirecciones")
+        else FetchResult(ok = false, url = currentUrl, error = lastError)
     }
 
     internal fun stripHtml(html: String): String {

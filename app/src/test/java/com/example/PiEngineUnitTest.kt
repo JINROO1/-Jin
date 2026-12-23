@@ -563,4 +563,35 @@ class PiEngineUnitTest {
         assertTrue(light.any { it.id == "smollm2-360m" })
         assertTrue(cpu.filterCuratedGguf("qwen", category = "código").isNotEmpty())
     }
+
+    @Test
+    fun resumableDownloader_helpers_and_agentRetryableErrors() {
+        val rd = com.example.engine.ResumableDownloader
+        assertEquals(100L to 500L, rd.parseContentRange("bytes 100-199/500"))
+        assertEquals(0L to null, rd.parseContentRange("bytes 0-99/*"))
+        assertEquals(-1L to 1000L, rd.parseContentRange("bytes */1000"))
+        assertNull(rd.parseContentRange("invalid"))
+        assertNull(rd.parseContentRange(null))
+
+        assertTrue(rd.isRetryableHttpCode(408))
+        assertTrue(rd.isRetryableHttpCode(429))
+        assertTrue(rd.isRetryableHttpCode(503))
+        assertFalse(rd.isRetryableHttpCode(200))
+        assertFalse(rd.isRetryableHttpCode(404))
+        assertFalse(rd.isRetryableHttpCode(401))
+
+        assertEquals(1200L, rd.computeRetryDelayMs(0))
+        assertEquals(2400L, rd.computeRetryDelayMs(1))
+        assertEquals(5000L, rd.computeRetryDelayMs(0, "5"))
+        assertEquals(30000L, rd.computeRetryDelayMs(0, "999"))
+
+        val client = PiAgentClient()
+        assertTrue(client.isRetryableError("Error de red: SocketTimeoutException"))
+        assertTrue(client.isRetryableError("unexpected EOF on stream"))
+        assertTrue(client.isRetryableError("Connection reset by peer"))
+        assertTrue(client.isRetryableError("HTTP 503: upstream unavailable"))
+        assertFalse(client.isRetryableError("Generación cancelada por el usuario"))
+        assertFalse(client.isRetryableError("HTTP 401: invalid API key"))
+        assertFalse(client.isRetryableError(null))
+    }
 }

@@ -139,9 +139,10 @@ class PiAgentClient(
             if (extensionTools.isNotEmpty()) add("${extensionTools.size} extensiones: ${extensionTools.joinToString { it.exposedName }}")
         }
         appendLine(
-            "Herramientas: list_files, find_files, read_file, edit_file, multi_edit, write_file, delete_file, move_file, grep_search, web_search, web_fetch, run_shell, env_info, todo_write, ask_user, git_status, git_diff, git_log, git_commit, git_branch, spawn_subagent, spawn_subagent_batch, create_extension, reload_extensions" +
+            "Herramientas: list_files, find_files, read_file, edit_file, multi_edit, write_file, delete_file, move_file, grep_search, web_search, web_fetch, download_file, run_shell, env_info, todo_write, ask_user, git_status, git_diff, git_log, git_commit, git_branch, spawn_subagent, spawn_subagent_batch, create_extension, reload_extensions" +
                 if (extraSummary.isNotEmpty()) ", más ${extraSummary.joinToString("; ")}" else "."
         )
+        appendLine("Para descargar archivos o binarios usa `download_file(url, dest_path)` (reanudable con HTTP Range y reintentos automáticos); si usas `curl` o `wget` en `run_shell`, añade siempre `-C - --retry 5` o `-c --tries=5`.")
         appendLine()
         appendLine("Extensiones UI declarativas (sin recompilar la app):")
         appendLine("Puedes crear o actualizar extensiones que modifiquen la interfaz usando `create_extension(slug, manifest_json)` (se guardan en `.pi/extensions/<slug>.json` y se recargan al instante).")
@@ -235,6 +236,16 @@ class PiAgentClient(
         put(fnTool("grep_search", "Busca texto (insensible a mayúsculas) en archivos del workspace.", JSONObject().put("query", strProp("Texto a buscar")), listOf("query")))
         put(fnTool("web_search", "Busca información actualizada en internet por palabras clave y devuelve títulos, URLs y extractos (sin API key).", JSONObject().put("query", strProp("Consulta de búsqueda")).put("max_results", intProp("Máximo de resultados (1-10, por defecto 6)")), listOf("query")))
         put(fnTool("web_fetch", "Descarga y extrae texto legible de una URL pública http(s) para consultar documentación (protección SSRF integrada).", JSONObject().put("url", strProp("URL pública http:// o https://")), listOf("url")))
+        put(
+            fnTool(
+                "download_file",
+                "Descarga un archivo binario o de texto desde una URL pública http(s) al workspace con soporte HTTP Range reanudable (.part) y reintentos automáticos ante cortes de red (protección SSRF integrada).",
+                JSONObject()
+                    .put("url", strProp("URL pública http:// o https://"))
+                    .put("dest_path", strProp("Ruta destino relativa dentro del workspace (ej: assets/model.bin)")),
+                listOf("url", "dest_path")
+            )
+        )
         put(fnTool("run_shell", "Ejecuta un comando shell en Android o dentro del rootfs Linux (proot/chroot) si está instalado.", JSONObject().put("command", strProp("Comando a ejecutar")).put("in_linux_rootfs", boolProp("Si true y el rootfs está instalado, ejecuta dentro de proot/chroot")), listOf("command")))
         put(fnTool("env_info", "Inspecciona el entorno Android/Linux (ABI, almacenamiento libre, rootfs, herramientas CLI disponibles, MCP y extensiones).", JSONObject()))
         put(
@@ -658,10 +669,26 @@ class PiAgentClient(
         return AgentConversationMessage("assistant", collectedText.toString(), toolExchanges.toList(), collectedThinking.toString())
     }
 
-    private fun isRetryableError(err: String?): Boolean {
+    internal fun isRetryableError(err: String?): Boolean {
         if (err == null) return false
-        return err.startsWith("HTTP 429") || err.startsWith("HTTP 500") ||
-            err.startsWith("HTTP 502") || err.startsWith("HTTP 503") || err.startsWith("HTTP 504")
+        val lower = err.lowercase()
+        if (lower.contains("cancelada")) return false
+        if (err.startsWith("HTTP 408") || err.startsWith("HTTP 425") || err.startsWith("HTTP 429") ||
+            err.startsWith("HTTP 500") || err.startsWith("HTTP 502") || err.startsWith("HTTP 503") || err.startsWith("HTTP 504")
+        ) return true
+        return listOf(
+            "error de red",
+            "error de conexión",
+            "timeout",
+            "timed out",
+            "reset",
+            "eof",
+            "broken pipe",
+            "failed to connect",
+            "unable to resolve",
+            "connection",
+            "unexpected end"
+        ).any { lower.contains(it) }
     }
 
     private data class AnthropicStreamOut(
@@ -1215,7 +1242,7 @@ class PiAgentClient(
         val extTool = extToolMap[call.name]
 
         // En modo solo lectura bloquear herramientas que modifican el workspace o ejecutan cambios
-        if (readOnlyMode && call.name in setOf("write_file", "edit_file", "multi_edit", "delete_file", "move_file", "git_commit", "create_extension")) {
+        if (readOnlyMode && call.name in setOf("write_file", "edit_file", "multi_edit", "delete_file", "move_file", "download_file", "git_commit", "create_extension")) {
             return JSONObject().put("ok", false).put("error", "readonly_mode_active: ${call.name} bloqueado").toString()
         }
 
@@ -1586,6 +1613,70 @@ class PiAgentClient(
                 .put("status", fetchRes.statusCode)
                 .put("body", fetchRes.body.take(8000))
                 .put("error", fetchRes.error ?: "")
+                .toString()
+        }
+
+        // Herramienta download_file reanudable con HTTP Range, backoff y protección SSRF
+        if (call.name == "download_file") {
+            val targetUrl = args.optString("url").trim()
+            val relDest = args.optString("dest_path").trim().trimStart('/')
+            if (targetUrl.isEmpty() || relDest.isEmpty()) {
+                return JSONObject().put("ok", false).put("error", "url y dest_path requeridos").toString()
+            }
+            if (relDest.contains("..")) {
+                return JSONObject().put("ok", false).put("error", "dest_path no puede salir del workspace").toString()
+            }
+            val ssrfErr = PiWebFetcher.validatePublicUrlAndResolve(targetUrl)
+            if (ssrfErr != null) {
+                return JSONObject().put("ok", false).put("error", ssrfErr).toString()
+            }
+            val baseDir = java.io.File(diag.workspaceDir).canonicalFile
+            val destFile = java.io.File(baseDir, relDest).canonicalFile
+            if (!destFile.path.startsWith(baseDir.path + java.io.File.separator)) {
+                return JSONObject().put("ok", false).put("error", "ruta destino fuera del workspace").toString()
+            }
+            val decision = requestPermission("download_file $targetUrl -> $relDest", false)
+            if (decision == PermDecision.DENY) {
+                onEvent(AgentLoopEvent.ToolFinished(call.id, "download_file", false, "denegado", "acción rechazada por el usuario", durationMs = System.currentTimeMillis() - start))
+                return JSONObject().put("ok", false).put("error", "permission_denied_by_user").toString()
+            }
+            onEvent(AgentLoopEvent.ToolStarted(call.id, "download_file", "$relDest ← $targetUrl", ToolKind.EDIT))
+            val dl = ResumableDownloader.downloadFileResumable(
+                url = targetUrl,
+                destFile = destFile,
+                maxRetries = 5,
+                activeCallRef = activeCall,
+                urlValidator = PiWebFetcher::validatePublicUrlAndResolve,
+                onProgress = { prog ->
+                    onEvent(AgentLoopEvent.Status("descargando ${prog.statusText}"))
+                }
+            )
+            val summary = if (dl.ok) {
+                buildString {
+                    append("✔ guardado en $relDest (${ResumableDownloader.formatBytes(dl.bytesDownloaded)})")
+                    if (dl.resumedFromBytes > 0L) append(" · reanudado desde ${ResumableDownloader.formatBytes(dl.resumedFromBytes)}")
+                    if (dl.attempts > 1) append(" · ${dl.attempts} intentos")
+                }
+            } else {
+                dl.error ?: "error descargando $relDest"
+            }
+            onEvent(
+                AgentLoopEvent.ToolFinished(
+                    callId = call.id,
+                    name = "download_file",
+                    ok = dl.ok,
+                    summaryBadge = if (dl.ok) "✔ ${ResumableDownloader.formatBytes(dl.bytesDownloaded)}" else "✖ err",
+                    output = summary,
+                    durationMs = System.currentTimeMillis() - start
+                )
+            )
+            return JSONObject()
+                .put("ok", dl.ok)
+                .put("path", relDest)
+                .put("bytes", dl.bytesDownloaded)
+                .put("resumed_from_bytes", dl.resumedFromBytes)
+                .put("attempts", dl.attempts)
+                .put("error", dl.error ?: "")
                 .toString()
         }
 

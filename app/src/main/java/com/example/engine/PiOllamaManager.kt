@@ -14,11 +14,10 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.File
-import java.io.FileOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
+import java.io.IOException
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 @Immutable
@@ -619,66 +618,40 @@ object PiOllamaManager {
 
             for (url in urls) {
                 onProgress("conectando (${url.substringAfterLast('/')})…")
-                try {
-                    val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                        connectTimeout = 15_000
-                        readTimeout = 90_000
-                        instanceFollowRedirects = true
-                        setRequestProperty("User-Agent", "PiTerminal/1.0")
+                val urlHash = (url.hashCode() and 0x7FFFFFFF).toString(16)
+                val pkgFile = File(context.cacheDir, "ollama_${arch}_$urlHash.pkg")
+                val dl = ResumableDownloader.downloadFileResumable(
+                    url = url,
+                    destFile = pkgFile,
+                    maxRetries = 5,
+                    minExpectedBytes = 1024L * 1024L,
+                    onProgress = { prog ->
+                        onProgress("Ollama ($arch) · ${prog.statusText}")
                     }
-                    val code = conn.responseCode
-                    if (code !in 200..299) {
-                        lastFailure = "HTTP $code en ${url.substringAfterLast('/')}"
-                        conn.disconnect()
-                        continue
-                    }
-                    val totalBytes = conn.contentLengthLong
-                    val extractRes = conn.inputStream.use { raw ->
-                        var readTotal = 0L
-                        var lastReport = 0L
-                        val counting = object : java.io.FilterInputStream(raw) {
-                            override fun read(): Int {
-                                val b = super.read()
-                                if (b >= 0) readTotal++
-                                return b
-                            }
-                            override fun read(b: ByteArray, off: Int, len: Int): Int {
-                                val n = super.read(b, off, len)
-                                if (n > 0) {
-                                    readTotal += n
-                                    val now = System.currentTimeMillis()
-                                    if (now - lastReport >= 350L || readTotal == totalBytes) {
-                                        lastReport = now
-                                        if (totalBytes > 0L) {
-                                            val pct = ((readTotal * 100L) / totalBytes).toInt().coerceIn(0, 100)
-                                            onProgress("streaming CPU sin CUDA ($arch · $pct% · ${readTotal / (1024 * 1024)}/${totalBytes / (1024 * 1024)} MB)…")
-                                        } else {
-                                            onProgress("streaming CPU sin CUDA ($arch · ${readTotal / (1024 * 1024)} MB)…")
-                                        }
-                                    }
-                                }
-                                return n
-                            }
-                        }
-                        val bis = BufferedInputStream(counting, 64 * 1024)
-                        val compression = RootfsInstaller.detectCompression(bis, url)
-                        RootfsInstaller.extractOverlayTarStream(
-                            rawStream = bis,
-                            compression = compression,
-                            targetDir = usrLocal,
-                            entryFilter = ::shouldIncludeOllamaCpuEntry,
-                            onProgress = onProgress
-                        )
-                    }
-                    conn.disconnect()
-                    if (extractRes.ok) {
-                        extractOk = true
-                        break
-                    } else {
-                        lastFailure = extractRes.message
-                    }
-                } catch (e: Exception) {
-                    lastFailure = e.message ?: e.javaClass.simpleName
+                )
+                if (!dl.ok) {
+                    lastFailure = dl.error ?: "error descargando ${url.substringAfterLast('/')}"
+                    continue
+                }
+                onProgress("extrayendo CPU sin CUDA (${url.substringAfterLast('/')})…")
+                val extractRes = BufferedInputStream(pkgFile.inputStream(), 64 * 1024).use { bis ->
+                    val compression = RootfsInstaller.detectCompression(bis, url)
+                    RootfsInstaller.extractOverlayTarStream(
+                        rawStream = bis,
+                        compression = compression,
+                        targetDir = usrLocal,
+                        entryFilter = ::shouldIncludeOllamaCpuEntry,
+                        onProgress = onProgress
+                    )
+                }
+                if (extractRes.ok) {
+                    pkgFile.delete()
+                    extractOk = true
+                    break
+                } else {
+                    // Si el archivo extraído estaba corrupto, descartarlo antes de probar el mirror
+                    pkgFile.delete()
+                    lastFailure = extractRes.message
                 }
             }
 
@@ -861,6 +834,8 @@ object PiOllamaManager {
         hadManaged || launchPlan != null
     }
 
+    private val pullUserCanceled = AtomicBoolean(false)
+
     suspend fun pullModelStreaming(
         hostUrl: String,
         modelTag: String,
@@ -869,47 +844,105 @@ object PiOllamaManager {
         val cleanTag = sanitizeModelTag(modelTag)
             ?: return@withContext Result.failure(IllegalArgumentException("Nombre de modelo inválido: $modelTag"))
         val cleanHost = deriveHostUrl(hostUrl)
-        val body = buildPullRequestBody(cleanTag).toRequestBody(JSON_MEDIA_TYPE)
-        val req = Request.Builder()
-            .url("$cleanHost/api/pull")
-            .post(body)
-            .build()
+        val reqBody = buildPullRequestBody(cleanTag)
+        pullUserCanceled.set(false)
 
-        val call = pullClient.newCall(req)
-        activePullCall.set(call)
-        try {
-            call.execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    val errText = resp.body?.string()?.take(400).orEmpty()
-                    return@withContext Result.failure(
-                        IllegalStateException("HTTP ${resp.code} descargando $cleanTag: $errText")
-                    )
-                }
-                val source = resp.body?.byteStream()
-                    ?: return@withContext Result.failure(IllegalStateException("Respuesta vacía al descargar $cleanTag"))
-                var lastStatus = "preparando…"
-                source.bufferedReader().use { br ->
-                    while (true) {
-                        val line = br.readLine() ?: break
-                        val parsed = parsePullProgressLine(cleanTag, line) ?: continue
-                        if (!parsed.error.isNullOrBlank()) {
-                            return@withContext Result.failure(IllegalStateException(parsed.error))
-                        }
-                        lastStatus = parsed.status
-                        onProgress(parsed)
-                    }
-                }
-                Result.success("Modelo $cleanTag listo ($lastStatus)")
+        val maxAttempts = 6
+        var lastErrorMsg = "Error de red descargando $cleanTag"
+
+        for (attempt in 1..maxAttempts) {
+            if (pullUserCanceled.get()) {
+                return@withContext Result.failure(IllegalStateException("Descarga de $cleanTag cancelada"))
             }
-        } catch (e: Exception) {
-            val msg = if (call.isCanceled()) "Descarga de $cleanTag cancelada" else (e.message ?: "Error de red")
-            Result.failure(IllegalStateException(msg, e))
-        } finally {
-            activePullCall.compareAndSet(call, null)
+            val req = Request.Builder()
+                .url("$cleanHost/api/pull")
+                .post(reqBody.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            val call = pullClient.newCall(req)
+            activePullCall.set(call)
+
+            var retryable = false
+            try {
+                call.execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val errText = resp.body?.string()?.take(400).orEmpty()
+                        lastErrorMsg = "HTTP ${resp.code} descargando $cleanTag: $errText"
+                        retryable = ResumableDownloader.isRetryableHttpCode(resp.code) && attempt < maxAttempts
+                        if (!retryable) {
+                            return@withContext Result.failure(IllegalStateException(lastErrorMsg))
+                        }
+                        return@use
+                    }
+                    val source = resp.body?.byteStream()
+                    if (source == null) {
+                        lastErrorMsg = "Respuesta vacía al descargar $cleanTag"
+                        retryable = attempt < maxAttempts
+                        return@use
+                    }
+                    var lastStatus = "preparando…"
+                    var streamCompleted = false
+                    source.bufferedReader().use { br ->
+                        while (true) {
+                            if (pullUserCanceled.get() || call.isCanceled()) {
+                                return@withContext Result.failure(IllegalStateException("Descarga de $cleanTag cancelada"))
+                            }
+                            val line = br.readLine() ?: break
+                            val parsed = parsePullProgressLine(cleanTag, line) ?: continue
+                            if (!parsed.error.isNullOrBlank()) {
+                                val errLower = parsed.error.lowercase()
+                                val transientPullErr = listOf("timeout", "reset", "eof", "connection", "tls", "temporarily", "unavailable", "broken pipe", "i/o")
+                                    .any { errLower.contains(it) }
+                                lastErrorMsg = parsed.error
+                                if (transientPullErr && attempt < maxAttempts) {
+                                    retryable = true
+                                    return@use
+                                }
+                                return@withContext Result.failure(IllegalStateException(parsed.error))
+                            }
+                            lastStatus = parsed.status
+                            if (parsed.status.equals("success", ignoreCase = true)) {
+                                streamCompleted = true
+                            }
+                            onProgress(parsed)
+                        }
+                    }
+                    if (streamCompleted || lastStatus.isNotBlank()) {
+                        return@withContext Result.success("Modelo $cleanTag listo ($lastStatus)")
+                    }
+                    lastErrorMsg = "Conexión cerrada antes de completar $cleanTag"
+                    retryable = attempt < maxAttempts
+                }
+            } catch (e: IOException) {
+                if (pullUserCanceled.get() || call.isCanceled()) {
+                    return@withContext Result.failure(IllegalStateException("Descarga de $cleanTag cancelada", e))
+                }
+                lastErrorMsg = e.message ?: "Error de red"
+                retryable = attempt < maxAttempts
+            } catch (e: Exception) {
+                if (pullUserCanceled.get() || call.isCanceled()) {
+                    return@withContext Result.failure(IllegalStateException("Descarga de $cleanTag cancelada", e))
+                }
+                lastErrorMsg = e.message ?: "Error inesperado"
+                retryable = attempt < maxAttempts
+            } finally {
+                activePullCall.compareAndSet(call, null)
+            }
+
+            if (!retryable) break
+            val waitMs = ResumableDownloader.computeRetryDelayMs(attempt - 1)
+            onProgress(
+                OllamaPullProgress(
+                    model = cleanTag,
+                    status = "reconectando capa parcial ($attempt/${maxAttempts - 1}) en ${waitMs / 1000}s…"
+                )
+            )
+            delay(waitMs)
         }
+        Result.failure(IllegalStateException("$lastErrorMsg (capas parciales guardadas en Ollama para reanudar)"))
     }
 
     fun cancelActivePull(): Boolean {
+        pullUserCanceled.set(true)
         val call = activePullCall.getAndSet(null) ?: return false
         runCatching { call.cancel() }
         return true
@@ -943,17 +976,17 @@ object PiOllamaManager {
         val q = query.trim()
         if (q.length < 2) return@withContext localMatches
 
-        val remoteHits = runCatching {
-            val encoded = URLEncoder.encode(q, "UTF-8")
-            val req = Request.Builder()
+        val encoded = URLEncoder.encode(q, "UTF-8")
+        val remoteHits = ResumableDownloader.executeWithRetry(
+            Request.Builder()
                 .url("https://ollama.com/search?q=$encoded")
                 .header("User-Agent", "Mozilla/5.0 (Linux; Android 15) PiTerminal/1.0")
                 .get()
-                .build()
-            webSearchClient.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) parseOllamaLibraryHtml(resp.body?.string().orEmpty())
-                else emptyList()
-            }
+                .build(),
+            client = webSearchClient,
+            maxRetries = 2
+        ) { resp ->
+            parseOllamaLibraryHtml(resp.body?.string().orEmpty())
         }.getOrDefault(emptyList())
 
         if (remoteHits.isEmpty()) return@withContext localMatches

@@ -857,4 +857,116 @@ class PiRobolectricTest {
         vm.searchLocalCpuCatalog("smollm", category = "ligero")
         assertTrue(vm.state.value.localCpuCatalogModels.any { it.id == "smollm2-360m" })
     }
+
+    @Test
+    fun resumableDownloader_resumesAfterSocketDrop_and_handles416() = runBlocking {
+        val payload = ByteArray(1000) { i -> ((i * 31 + 7) and 0xFF).toByte() }
+        val seenRanges = mutableListOf<String>()
+        val seenIfRanges = mutableListOf<String>()
+
+        val server = java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val serverThread = Thread {
+            try {
+                // Attempt 1: send 200 OK + first 400 bytes, then drop socket
+                server.accept().use { sock ->
+                    val reader = sock.getInputStream().bufferedReader()
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val out = sock.getOutputStream()
+                    out.write(
+                        ("HTTP/1.1 200 OK\r\n" +
+                            "Content-Length: 1000\r\n" +
+                            "ETag: \"v1\"\r\n" +
+                            "Connection: close\r\n\r\n").toByteArray()
+                    )
+                    out.write(payload, 0, 400)
+                    out.flush()
+                }
+                // Attempt 2: verify Range & If-Range, send 206 Partial Content + remaining 600 bytes
+                server.accept().use { sock ->
+                    val reader = sock.getInputStream().bufferedReader()
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                        if (line.startsWith("Range:", ignoreCase = true)) seenRanges += line
+                        if (line.startsWith("If-Range:", ignoreCase = true)) seenIfRanges += line
+                    }
+                    val out = sock.getOutputStream()
+                    out.write(
+                        ("HTTP/1.1 206 Partial Content\r\n" +
+                            "Content-Range: bytes 400-999/1000\r\n" +
+                            "Content-Length: 600\r\n" +
+                            "ETag: \"v1\"\r\n" +
+                            "Connection: close\r\n\r\n").toByteArray()
+                    )
+                    out.write(payload, 400, 600)
+                    out.flush()
+                }
+                // Attempt 3 (for pre-populated 416 test): respond with 416 bytes */1000
+                server.accept().use { sock ->
+                    val reader = sock.getInputStream().bufferedReader()
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val out = sock.getOutputStream()
+                    out.write(
+                        ("HTTP/1.1 416 Range Not Satisfiable\r\n" +
+                            "Content-Range: bytes */1000\r\n" +
+                            "Content-Length: 0\r\n" +
+                            "Connection: close\r\n\r\n").toByteArray()
+                    )
+                    out.flush()
+                }
+            } catch (_: Exception) {
+            } finally {
+                runCatching { server.close() }
+            }
+        }
+        serverThread.isDaemon = true
+        serverThread.start()
+
+        val tempDir = File(appContext().cacheDir, "dl_test_${System.currentTimeMillis()}").apply { mkdirs() }
+        try {
+            val dest = File(tempDir, "model.bin")
+            val url = "http://127.0.0.1:$port/model.bin"
+            val result = com.example.engine.ResumableDownloader.downloadFileResumable(
+                url = url,
+                destFile = dest,
+                maxRetries = 3
+            )
+            assertTrue("Expected download to succeed after resume, error=${result.error}", result.ok)
+            assertEquals(2, result.attempts)
+            assertArrayEquals(payload, dest.readBytes())
+            assertFalse(File(tempDir, "model.bin.part").exists())
+            assertFalse(File(tempDir, "model.bin.meta").exists())
+            assertTrue(seenRanges.any { it.contains("bytes=400-") })
+            assertTrue(seenIfRanges.any { it.contains("\"v1\"") })
+
+            // Test 416 promotion when .part already contains all 1000 bytes
+            val dest416 = File(tempDir, "complete.bin")
+            File(tempDir, "complete.bin.part").writeBytes(payload)
+            File(tempDir, "complete.bin.meta").writeText(
+                JSONObject().put("url", url).put("total_bytes", 1000).toString()
+            )
+            val res416 = com.example.engine.ResumableDownloader.downloadFileResumable(
+                url = url,
+                destFile = dest416,
+                maxRetries = 1
+            )
+            assertTrue("Expected 416 complete .part promotion, error=${res416.error}", res416.ok)
+            assertArrayEquals(payload, dest416.readBytes())
+
+            // Verify SSRF guard blocks local addresses for agent downloads
+            assertNotNull(com.example.engine.PiWebFetcher.validatePublicUrlAndResolve("http://127.0.0.1:$port/model.bin"))
+            assertNotNull(com.example.engine.PiWebFetcher.validatePublicUrlAndResolve("http://192.168.1.10/secret"))
+            assertNotNull(com.example.engine.PiWebFetcher.validatePublicUrlAndResolve("ftp://example.com/file"))
+        } finally {
+            tempDir.deleteRecursively()
+            runCatching { server.close() }
+        }
+    }
 }

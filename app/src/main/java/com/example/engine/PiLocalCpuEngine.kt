@@ -13,9 +13,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.File
-import java.io.FileOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -404,11 +401,11 @@ object PiLocalCpuEngine {
                 .header("User-Agent", "PiTerminal/1.0")
                 .get()
                 .build()
-            val relJson = apiClient.newCall(relReq).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    return@withContext Result.failure(IllegalStateException("GitHub API HTTP ${resp.code}"))
-                }
+            val relRes = ResumableDownloader.executeWithRetry(relReq, client = apiClient, maxRetries = 3) { resp ->
                 resp.body?.string().orEmpty()
+            }
+            val relJson = relRes.getOrElse { err ->
+                return@withContext Result.failure(IllegalStateException("Error consultando GitHub Releases: ${err.message}"))
             }
             val (assetUrl, sizeLabel) = extractCpuAssetUrlFromReleaseJson(relJson, diag.primaryAbi)
                 ?: return@withContext Result.failure(
@@ -416,50 +413,30 @@ object PiLocalCpuEngine {
                 )
 
             onProgress("descargando motor ligero CPU ($sizeLabel)…")
+            val urlHash = (assetUrl.hashCode() and 0x7FFFFFFF).toString(16)
+            val pkgFile = File(context.cacheDir, "llama_cpp_$urlHash.pkg")
+            val dl = ResumableDownloader.downloadFileResumable(
+                url = assetUrl,
+                destFile = pkgFile,
+                client = downloadClient,
+                maxRetries = 5,
+                minExpectedBytes = 512 * 1024L,
+                onProgress = { prog ->
+                    onProgress("motor CPU ($sizeLabel) · ${prog.statusText}")
+                }
+            )
+            if (!dl.ok) {
+                return@withContext Result.failure(
+                    IllegalStateException("Error descargando llama.cpp: ${dl.error ?: "fallo de red"}")
+                )
+            }
+
+            onProgress("extrayendo motor CPU en /usr/local/llama_cpp…")
             val extractDir = File(diag.rootfsDir, "usr/local/llama_cpp").apply {
                 if (exists()) deleteRecursively()
                 mkdirs()
             }
-
-            val conn = (URL(assetUrl).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 15_000
-                readTimeout = 90_000
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "PiTerminal/1.0")
-            }
-            if (conn.responseCode !in 200..299) {
-                conn.disconnect()
-                return@withContext Result.failure(IllegalStateException("HTTP ${conn.responseCode} descargando llama.cpp"))
-            }
-            val totalBytes = conn.contentLengthLong
-            val res = conn.inputStream.use { raw ->
-                var readTotal = 0L
-                var lastReport = 0L
-                val counting = object : java.io.FilterInputStream(raw) {
-                    override fun read(): Int {
-                        val b = super.read()
-                        if (b >= 0) readTotal++
-                        return b
-                    }
-                    override fun read(b: ByteArray, off: Int, len: Int): Int {
-                        val n = super.read(b, off, len)
-                        if (n > 0) {
-                            readTotal += n
-                            val now = System.currentTimeMillis()
-                            if (now - lastReport >= 300L || readTotal == totalBytes) {
-                                lastReport = now
-                                if (totalBytes > 0L) {
-                                    val pct = ((readTotal * 100L) / totalBytes).toInt().coerceIn(0, 100)
-                                    onProgress("descargando motor CPU ($pct% · ${readTotal / (1024 * 1024)}/${totalBytes / (1024 * 1024)} MB)…")
-                                } else {
-                                    onProgress("descargando motor CPU (${readTotal / (1024 * 1024)} MB)…")
-                                }
-                            }
-                        }
-                        return n
-                    }
-                }
-                val bis = BufferedInputStream(counting, 64 * 1024)
+            val res = BufferedInputStream(pkgFile.inputStream(), 64 * 1024).use { bis ->
                 val compression = RootfsInstaller.detectCompression(bis, assetUrl)
                 RootfsInstaller.extractOverlayTarStream(
                     rawStream = bis,
@@ -469,10 +446,10 @@ object PiLocalCpuEngine {
                     onProgress = onProgress
                 )
             }
-            conn.disconnect()
             if (!res.ok) {
                 return@withContext Result.failure(IllegalStateException("Error extrayendo llama.cpp: ${res.message}"))
             }
+            pkgFile.delete()
 
             val serverFile = extractDir.walkTopDown()
                 .firstOrNull { it.isFile && it.name == "llama-server" }
@@ -540,17 +517,16 @@ exec "$serverRootfsPath" "${'$'}@"
             val q = query.trim()
             if (q.length < 2) return@withContext local
 
-            val hits = runCatching {
-                val encoded = URLEncoder.encode(q, "UTF-8")
-                val req = Request.Builder()
-                    .url("https://huggingface.co/api/models?search=$encoded&filter=gguf&sort=downloads&direction=-1&limit=10")
+            val hits = ResumableDownloader.executeWithRetry(
+                Request.Builder()
+                    .url("https://huggingface.co/api/models?search=${URLEncoder.encode(q, "UTF-8")}&filter=gguf&sort=downloads&direction=-1&limit=10")
                     .header("User-Agent", "PiTerminal/1.0")
                     .get()
-                    .build()
-                apiClient.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) parseHfSearchModelsJson(resp.body?.string().orEmpty())
-                    else emptyList()
-                }
+                    .build(),
+                client = apiClient,
+                maxRetries = 2
+            ) { resp ->
+                parseHfSearchModelsJson(resp.body?.string().orEmpty())
             }.getOrDefault(emptyList())
 
             if (hits.isEmpty()) return@withContext local
@@ -560,16 +536,16 @@ exec "$serverRootfsPath" "${'$'}@"
             for ((repoId, downloads) in hits.take(6)) {
                 val key = repoId.lowercase()
                 if (key in merged) continue
-                val fileInfo = runCatching {
-                    val treeReq = Request.Builder()
+                val fileInfo = ResumableDownloader.executeWithRetry(
+                    Request.Builder()
                         .url("https://huggingface.co/api/models/$repoId/tree/main")
                         .header("User-Agent", "PiTerminal/1.0")
                         .get()
-                        .build()
-                    apiClient.newCall(treeReq).execute().use { resp ->
-                        if (resp.isSuccessful) pickBestGgufFilenameFromTreeJson(resp.body?.string().orEmpty())
-                        else null
-                    }
+                        .build(),
+                    client = apiClient,
+                    maxRetries = 2
+                ) { resp ->
+                    pickBestGgufFilenameFromTreeJson(resp.body?.string().orEmpty())
                 }.getOrNull() ?: continue
 
                 val (fname, sizeBytes) = fileInfo
@@ -607,72 +583,29 @@ exec "$serverRootfsPath" "${'$'}@"
 
         val modelsDir = modelsDirInRootfs(diag)
         val finalFile = File(modelsDir, cleanFilename)
-        val partFile = File(modelsDir, "$cleanFilename.part")
 
-        val req = Request.Builder()
-            .url(cleanUrl)
-            .header("User-Agent", "PiTerminal/1.0")
-            .get()
-            .build()
-        val call = downloadClient.newCall(req)
-        activeGgufCall.set(call)
+        val dl = ResumableDownloader.downloadFileResumable(
+            url = cleanUrl,
+            destFile = finalFile,
+            client = downloadClient,
+            maxRetries = 5,
+            minExpectedBytes = 1024L,
+            activeCallRef = activeGgufCall,
+            onProgress = { prog ->
+                onProgress(prog.statusText, prog.percent)
+            }
+        )
 
-        try {
-            call.execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    return@withContext Result.failure(IllegalStateException("HTTP ${resp.code} descargando $cleanFilename"))
-                }
-                val body = resp.body
-                    ?: return@withContext Result.failure(IllegalStateException("Respuesta vacía descargando $cleanFilename"))
-                val totalBytes = body.contentLength()
-                body.byteStream().use { input ->
-                    FileOutputStream(partFile).use { out ->
-                        val buf = ByteArray(32 * 1024)
-                        var readTotal = 0L
-                        var lastReport = 0L
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            out.write(buf, 0, n)
-                            readTotal += n
-                            val now = System.currentTimeMillis()
-                            if (now - lastReport >= 300L || (totalBytes > 0L && readTotal == totalBytes)) {
-                                lastReport = now
-                                val pct = if (totalBytes > 0L) ((readTotal * 100L) / totalBytes).toInt().coerceIn(0, 100) else null
-                                val txt = buildString {
-                                    append("descargando $cleanFilename")
-                                    if (pct != null) append(" ($pct%)")
-                                    append(" · ${PiOllamaManager.formatSizeBytes(readTotal)}")
-                                    if (totalBytes > 0L) append("/${PiOllamaManager.formatSizeBytes(totalBytes)}")
-                                }
-                                onProgress(txt, pct)
-                            }
-                        }
-                    }
-                }
-            }
-            if (partFile.length() < 1024L) {
-                partFile.delete()
-                return@withContext Result.failure(IllegalStateException("Archivo GGUF descargado vacío o corrupto"))
-            }
-            if (finalFile.exists()) finalFile.delete()
-            if (!partFile.renameTo(finalFile)) {
-                partFile.copyTo(finalFile, overwrite = true)
-                partFile.delete()
-            }
+        if (dl.ok) {
             Result.success(
                 LocalGgufModel(
                     filename = cleanFilename,
-                    sizeBytes = finalFile.length(),
+                    sizeBytes = dl.file.length(),
                     rootfsPath = "/root/.llama/models/$cleanFilename"
                 )
             )
-        } catch (e: Exception) {
-            partFile.delete()
-            val msg = if (call.isCanceled()) "Descarga de $cleanFilename cancelada" else (e.message ?: "Error de red")
-            Result.failure(IllegalStateException(msg, e))
-        } finally {
-            activeGgufCall.compareAndSet(call, null)
+        } else {
+            Result.failure(IllegalStateException(dl.error ?: "Error descargando $cleanFilename"))
         }
     }
 
