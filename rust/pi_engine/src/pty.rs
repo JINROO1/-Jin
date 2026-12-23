@@ -21,6 +21,7 @@ const SIGHUP: c_int = 1;
 const SIGTERM: c_int = 15;
 const SIGKILL: c_int = 9;
 const WNOHANG: c_int = 1;
+const X_OK: c_int = 1;
 
 #[repr(C)]
 struct WinSize {
@@ -61,6 +62,7 @@ extern "C" {
     fn kill(pid: c_int, sig: c_int) -> c_int;
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
     fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+    fn access(pathname: *const c_char, mode: c_int) -> c_int;
 }
 
 pub fn spawn_from_json(config_json: &str) -> String {
@@ -161,7 +163,28 @@ pub fn spawn_from_json(config_json: &str) -> String {
                 close(slave_fd);
             }
             let _ = chdir(cwd_c.as_ptr());
-            execve(prog_c.as_ptr(), arg_ptrs.as_ptr(), env_ptrs.as_ptr());
+            let mut resolved_prog = prog_c;
+            if !program.contains('/') {
+                let search_dirs = [
+                    "/system/bin",
+                    "/system/xbin",
+                    "/vendor/bin",
+                    "/sbin",
+                    "/su/bin",
+                    "/data/local/xbin",
+                    "/data/local/bin",
+                ];
+                for dir in search_dirs {
+                    let cand = format!("{}/{}", dir, program);
+                    if let Ok(cand_c) = CString::new(cand.as_str()) {
+                        if access(cand_c.as_ptr(), X_OK) == 0 {
+                            resolved_prog = cand_c;
+                            break;
+                        }
+                    }
+                }
+            }
+            execve(resolved_prog.as_ptr(), arg_ptrs.as_ptr(), env_ptrs.as_ptr());
             _exit(127);
         }
 

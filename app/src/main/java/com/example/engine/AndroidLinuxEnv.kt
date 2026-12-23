@@ -47,20 +47,21 @@ object AndroidLinuxEnv {
             rustSoLoaded = PiNativeBridge.isNativeLoaded,
             prootBinaryPresent = File(nativeLibDir, "libproot.so").exists(),
             loaderBinaryPresent = File(nativeLibDir, "libproot_loader.so").exists(),
-            rootfsInstalled = File(rootfsDir, "bin/sh").exists() || File(rootfsDir, "usr/bin/sh").exists()
+            rootfsInstalled = File(rootfsDir, "bin/sh").exists() || File(rootfsDir, "usr/bin/sh").exists(),
+            suPath = rootDetection.third
         )
     }
 
-    private fun detectRoot(): Pair<Boolean, String> {
-        val magisk = listOf("/data/adb/magisk", "/sbin/.magisk").any { File(it).exists() }
-        if (magisk) return true to "Magisk"
-        val ksu = File("/data/adb/ksu").exists()
-        if (ksu) return true to "KernelSU"
-        val apatch = File("/data/adb/ap").exists()
-        if (apatch) return true to "APatch"
+    private fun detectRoot(): Triple<Boolean, String, String?> {
         val su = suPaths.firstOrNull { File(it).exists() }
-        if (su != null) return true to "su ($su)"
-        return false to "no detectado"
+        val magisk = listOf("/data/adb/magisk", "/sbin/.magisk").any { File(it).exists() }
+        if (magisk) return Triple(true, "Magisk", su ?: "/system/bin/su")
+        val ksu = File("/data/adb/ksu").exists()
+        if (ksu) return Triple(true, "KernelSU", su ?: "/system/bin/su")
+        val apatch = File("/data/adb/ap").exists()
+        if (apatch) return Triple(true, "APatch", su ?: "/system/bin/su")
+        if (su != null) return Triple(true, "su ($su)", su)
+        return Triple(false, "no detectado", null)
     }
 
     fun buildLaunchPlanFallback(
@@ -110,7 +111,12 @@ object AndroidLinuxEnv {
                     args += "--bind=$bind=$bind"
                 }
             }
-            args += listOf("/usr/bin/env", "-i", distro.shell, "--login")
+            val effectiveShell = if (File(diag.rootfsDir, distro.shell.removePrefix("/")).exists()) {
+                distro.shell
+            } else {
+                "/bin/sh"
+            }
+            args += listOf(effectiveShell, "-l")
             LaunchPlan(
                 executable = "${diag.nativeLibDir}/libproot.so",
                 args = args,
@@ -130,9 +136,15 @@ object AndroidLinuxEnv {
                 val src = if (bind == "/sdcard" && diag.sdkInt >= 34) "/storage/self/primary" else bind
                 scriptParts += "mkdir -p \"\$ROOTFS$bind\" && mount --bind '$src' \"\$ROOTFS$bind\" 2>/dev/null || true"
             }
-            scriptParts += "exec chroot \"\$ROOTFS\" /usr/bin/env -i HOME=/root TERM=xterm-256color PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin ${distro.shell} --login"
+            val effectiveShell = if (File(diag.rootfsDir, distro.shell.removePrefix("/")).exists()) {
+                distro.shell
+            } else {
+                "/bin/sh"
+            }
+            scriptParts += "exec chroot \"\$ROOTFS\" /usr/bin/env -i HOME=/root TERM=xterm-256color PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin $effectiveShell -l"
+            val suExe = diag.suPath ?: "/system/bin/su"
             LaunchPlan(
-                executable = "su",
+                executable = suExe,
                 args = listOf("-c", scriptParts.joinToString(" && ")),
                 env = env,
                 warnings = warnings,
@@ -221,16 +233,22 @@ object AndroidLinuxEnv {
     ): ProcessBuilder {
         val cmdArgs = mutableListOf(plan.executable)
         if (plan.executable.endsWith("libproot.so")) {
-            val baseArgs = plan.args.dropLast(1) // quita "--login"
+            val baseArgs = plan.args.dropLast(1) // quita "-l" o "--login"
             cmdArgs.addAll(baseArgs)
             cmdArgs.add("-c")
             cmdArgs.add(command)
         } else {
-            // chroot vía su -c: sustituir --login por -c '<comando>' con escape seguro
+            // chroot vía su -c
             val escaped = command.replace("'", "'\"'\"'")
-            if (plan.args.size >= 2 && plan.args[0] == "-c" && plan.args[1].endsWith("--login")) {
+            if (plan.args.size >= 2 && plan.args[0] == "-c") {
+                val script = plan.args[1]
+                val subCmd = when {
+                    script.endsWith("-l") -> script.removeSuffix("-l") + "-c '$escaped'"
+                    script.endsWith("--login") -> script.removeSuffix("--login") + "-c '$escaped'"
+                    else -> "$script -c '$escaped'"
+                }
                 cmdArgs.add("-c")
-                cmdArgs.add(plan.args[1].removeSuffix("--login") + "-c '$escaped'")
+                cmdArgs.add(subCmd)
             } else {
                 cmdArgs.addAll(plan.args)
             }

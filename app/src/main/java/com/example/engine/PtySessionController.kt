@@ -83,10 +83,21 @@ class PtySessionController(private val scope: CoroutineScope) {
                     return false
                 }
                 if (!diag.rootfsInstalled) {
-                    emitLocalError("rootfs ${distro.key} aún no instalado — ve a «entorno» e instala Alpine/Ubuntu")
+                    emitLocalError("rootfs ${distro.key} aún no instalado — ve a «entorno» e instala Alpine/Ubuntu/Debian")
                     return false
                 }
-                val plan = launchPlan ?: return false
+                val plan = if (launchPlan != null && launchPlan.executable.endsWith("libproot.so")) {
+                    launchPlan
+                } else {
+                    PiNativeBridge.buildLaunchPlan(
+                        backend = LinuxBackend.PROOT,
+                        distro = distro,
+                        diag = diag,
+                        binds = listOf("/sdcard", "/dev", "/proc", "/sys", "/tmp"),
+                        link2Symlink = true,
+                        killOnExit = true
+                    )
+                }
                 Triple(plan.executable, plan.args, plan.env)
             }
             PtyMode.CHROOT_ROOT -> {
@@ -95,10 +106,21 @@ class PtySessionController(private val scope: CoroutineScope) {
                     return false
                 }
                 if (!diag.rootfsInstalled) {
-                    emitLocalError("rootfs ${distro.key} aún no instalado — ve a «entorno»")
+                    emitLocalError("rootfs ${distro.key} aún no instalado — ve a «entorno» e instala Alpine/Ubuntu/Debian")
                     return false
                 }
-                val plan = launchPlan ?: return false
+                val plan = if (launchPlan != null && !launchPlan.executable.endsWith("libproot.so")) {
+                    launchPlan
+                } else {
+                    PiNativeBridge.buildLaunchPlan(
+                        backend = LinuxBackend.CHROOT,
+                        distro = distro,
+                        diag = diag,
+                        binds = listOf("/sdcard", "/dev", "/proc", "/sys", "/tmp"),
+                        link2Symlink = true,
+                        killOnExit = true
+                    )
+                }
                 Triple(plan.executable, plan.args, plan.env)
             }
         }

@@ -309,4 +309,71 @@ class PiEngineUnitTest {
             assertTrue(cmd.contains("bansos-router"))
         }
     }
+
+    @Test
+    fun bootstrapPackagesCommand_containsCleanStagesAndVerification() {
+        val alpine = RootfsInstaller.bootstrapPackagesCommand(LinuxDistro.ALPINE_321)
+        assertTrue(alpine.contains("apk update"))
+        assertTrue(alpine.contains("apk add"))
+        assertTrue(alpine.contains("python3"))
+        assertTrue(alpine.contains("nodejs"))
+
+        listOf(LinuxDistro.DEBIAN_BOOKWORM, LinuxDistro.DEBIAN_12).forEach { d ->
+            val deb = RootfsInstaller.bootstrapPackagesCommand(d)
+            assertTrue(deb.contains("APT::Sandbox::User"))
+            assertTrue(deb.contains("lock-frontend"))
+            assertTrue(deb.contains("dpkg --configure -a"))
+            assertTrue(deb.contains("apt-get"))
+            assertTrue(deb.contains("build-essential"))
+        }
+    }
+
+    @Test
+    fun launchPlanFallback_usesEffectiveShellAndSuPath() {
+        val dummyDiag = com.example.engine.LinuxEnvDiagnostics(
+            sdkInt = 35,
+            androidRelease = "15",
+            primaryAbi = "arm64-v8a",
+            supportedAbis = listOf("arm64-v8a"),
+            pageSizeBytes = 16384L,
+            is16KbReady = true,
+            nativeLibDir = "/data/app/lib/arm64",
+            workspaceDir = "/data/user/0/app/files/workspace",
+            rootfsDir = "/tmp/non_existent_rootfs_test_123",
+            tmpDir = "/data/user/0/app/cache",
+            hasRoot = true,
+            rootMethod = "su (/system/bin/su)",
+            rustSoLoaded = false,
+            prootBinaryPresent = true,
+            loaderBinaryPresent = true,
+            rootfsInstalled = false,
+            suPath = "/system/bin/su"
+        )
+
+        // En ausencia de /bin/bash en rootfsDir ficticio, debe hacer fallback a /bin/sh -l
+        val prootPlan = com.example.engine.AndroidLinuxEnv.buildLaunchPlanFallback(
+            backend = com.example.engine.LinuxBackend.PROOT,
+            distro = LinuxDistro.DEBIAN_12,
+            diag = dummyDiag,
+            binds = listOf("/sdcard"),
+            link2Symlink = true,
+            killOnExit = true
+        )
+        assertTrue(prootPlan.executable.endsWith("libproot.so"))
+        assertEquals("/bin/sh", prootPlan.args[prootPlan.args.size - 2])
+        assertEquals("-l", prootPlan.args.last())
+
+        // En chroot con hasRoot = true, debe usar suPath y script con chroot y /bin/sh -l
+        val chrootPlan = com.example.engine.AndroidLinuxEnv.buildLaunchPlanFallback(
+            backend = com.example.engine.LinuxBackend.CHROOT,
+            distro = LinuxDistro.DEBIAN_12,
+            diag = dummyDiag,
+            binds = listOf("/sdcard"),
+            link2Symlink = true,
+            killOnExit = true
+        )
+        assertEquals("/system/bin/su", chrootPlan.executable)
+        assertTrue(chrootPlan.args[1].contains("exec chroot"))
+        assertTrue(chrootPlan.args[1].contains("/bin/sh -l"))
+    }
 }

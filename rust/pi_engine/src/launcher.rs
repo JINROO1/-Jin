@@ -19,6 +19,7 @@ pub struct LaunchConfig {
     pub binds: Vec<String>,
     pub kill_on_exit: bool,
     pub link2symlink: bool,
+    pub su_path: Option<String>,
 }
 
 impl LaunchConfig {
@@ -60,6 +61,7 @@ impl LaunchConfig {
                 .get("link2symlink")
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(true),
+            su_path: root.get("su_path").and_then(JsonValue::as_str).map(|s| s.to_string()),
         })
     }
 }
@@ -149,10 +151,17 @@ pub fn build_launch_plan(cfg: &LaunchConfig) -> LaunchPlan {
                 }
             }
 
-            args.push("/usr/bin/env".into());
-            args.push("-i".into());
-            args.push(cfg.shell.clone());
-            args.push("--login".into());
+            let effective_shell = {
+                let candidate = format!("{}/{}", cfg.rootfs.trim_end_matches('/'), cfg.shell.trim_start_matches('/'));
+                if Path::new(&candidate).exists() {
+                    cfg.shell.clone()
+                } else {
+                    "/bin/sh".to_string()
+                }
+            };
+
+            args.push(effective_shell);
+            args.push("-l".into());
 
             LaunchPlan {
                 executable: proot_bin,
@@ -192,13 +201,22 @@ pub fn build_launch_plan(cfg: &LaunchConfig) -> LaunchPlan {
                     target
                 ));
             }
+            let effective_shell = {
+                let candidate = format!("{}/{}", cfg.rootfs.trim_end_matches('/'), cfg.shell.trim_start_matches('/'));
+                if Path::new(&candidate).exists() {
+                    cfg.shell.clone()
+                } else {
+                    "/bin/sh".to_string()
+                }
+            };
             script_lines.push(format!(
-                "exec chroot \"$ROOTFS\" /usr/bin/env -i HOME=/root TERM=xterm-256color PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin {} --login",
-                cfg.shell
+                "exec chroot \"$ROOTFS\" /usr/bin/env -i HOME=/root TERM=xterm-256color PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin {} -l",
+                effective_shell
             ));
 
+            let su_exe = cfg.su_path.clone().unwrap_or_else(|| "/system/bin/su".into());
             LaunchPlan {
-                executable: "su".into(),
+                executable: su_exe,
                 args: vec!["-c".into(), script_lines.join(" && ")],
                 env,
                 warnings,
@@ -224,6 +242,7 @@ mod tests {
             binds: vec!["/sdcard".into(), "/dev".into(), "/proc".into()],
             kill_on_exit: true,
             link2symlink: true,
+            su_path: None,
         };
         let plan = build_launch_plan(&cfg);
         assert!(plan.args.iter().any(|a| a == "--bind=/storage/self/primary=/sdcard"));
@@ -243,6 +262,7 @@ mod tests {
             binds: vec!["/dev".into(), "/proc".into()],
             kill_on_exit: true,
             link2symlink: true,
+            su_path: None,
         };
         let plan = build_launch_plan(&cfg);
         assert!(plan.executable.ends_with("libproot.so"));

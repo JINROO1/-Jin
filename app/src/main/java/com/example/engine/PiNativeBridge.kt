@@ -80,6 +80,7 @@ object PiNativeBridge {
                 put("binds", JSONArray(binds))
                 put("kill_on_exit", killOnExit)
                 put("link2symlink", link2Symlink)
+                if (diag.suPath != null) put("su_path", diag.suPath)
             }.toString()
             val parsed = runCatching {
                 val res = JSONObject(nativeBuildLaunchPlan(payload))

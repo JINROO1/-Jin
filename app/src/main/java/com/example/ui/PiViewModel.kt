@@ -1216,8 +1216,16 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         killOnExit: Boolean = _state.value.killOnExit
     ) {
         val plan = PiNativeBridge.buildLaunchPlan(backend, distro, diag, binds, link2Symlink, killOnExit)
-        val sizeMb = RootfsInstaller.calculateDirSizeBytes(File(diag.rootfsDir)) / (1024L * 1024L)
-        _state.update { it.copy(backend = backend, distro = distro, envDiagnostics = diag, launchPlan = plan, rootfsSizeMb = sizeMb) }
+        _state.update { it.copy(backend = backend, distro = distro, envDiagnostics = diag, launchPlan = plan) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val rootfsFile = File(diag.rootfsDir)
+            if (rootfsFile.exists()) {
+                val sizeMb = RootfsInstaller.calculateDirSizeBytes(rootfsFile) / (1024L * 1024L)
+                _state.update { it.copy(rootfsSizeMb = sizeMb) }
+            } else {
+                _state.update { it.copy(rootfsSizeMb = 0L) }
+            }
+        }
     }
 
     fun testLaunchPlanInTerminal() {
@@ -1321,17 +1329,111 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun bootstrapRootfsPackages() {
-        val diag = _state.value.envDiagnostics ?: return
+        if (_state.value.rootfsBusy) {
+            showToast("operación en curso…", "⟳")
+            return
+        }
+        val distro = _state.value.distro
+        val diag = _state.value.envDiagnostics ?: AndroidLinuxEnv.inspect(getApplication(), distro)
         if (!diag.rootfsInstalled) {
             showToast("instala primero un rootfs Linux", "⚠", isWarning = true)
             return
         }
-        val cmd = RootfsInstaller.bootstrapPackagesCommand(_state.value.distro)
+        val plan = _state.value.launchPlan ?: PiNativeBridge.buildLaunchPlan(
+            backend = _state.value.backend,
+            distro = distro,
+            diag = diag,
+            binds = _state.value.binds,
+            link2Symlink = _state.value.link2Symlink,
+            killOnExit = _state.value.killOnExit
+        )
+
         selectTab(PiTab.TERMINAL)
-        viewModelScope.launch {
-            runShellCommand(cmd, inRootfs = true, timeoutSeconds = 240L)
-            val nextDiag = AndroidLinuxEnv.inspect(getApplication(), _state.value.distro)
-            rebuildLaunchPlan(diag = nextDiag)
+        val toolId = uid()
+        val startMs = System.currentTimeMillis()
+        val logBuilder = StringBuilder()
+        appendEntry(
+            TermEntry.ToolBlock(
+                id = toolId,
+                kind = ToolKind.BASH,
+                icon = "↓",
+                name = "paquetes dev",
+                detail = "${distro.label} · git, python3, nodejs, build",
+                badgeText = "instalando…",
+                badgeKind = BadgeKind.RUN,
+                rawOutput = "iniciando instalación de paquetes dev en ${distro.label}…",
+                isOpen = true
+            )
+        )
+        _state.update {
+            it.copy(
+                rootfsBusy = true,
+                rootfsStatus = "instalando paquetes dev (git/python/node) en ${distro.key}…"
+            )
+        }
+        PiBackgroundService.updateStatus(getApplication(), "Instalando paquetes dev en ${distro.key}…")
+
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val cmd = RootfsInstaller.bootstrapPackagesCommand(distro)
+                val scriptFile = File(diag.rootfsDir, "tmp/pi-bootstrap-dev.sh").apply {
+                    parentFile?.mkdirs()
+                    writeText(cmd)
+                    setExecutable(true, false)
+                }
+
+                val res = AndroidLinuxEnv.executeInRootfs(
+                    plan = plan,
+                    command = "/bin/sh /tmp/pi-bootstrap-dev.sh",
+                    timeoutSeconds = 240L,
+                    maxOutputChars = 8000,
+                    onOutputLine = { line ->
+                        val clean = line.trim()
+                        if (clean.isNotEmpty()) {
+                            synchronized(logBuilder) {
+                                logBuilder.appendLine(clean)
+                            }
+                            val preview = synchronized(logBuilder) { logBuilder.toString().trimEnd().takeLast(6000) }
+                            _state.update { st ->
+                                st.copy(
+                                    rootfsStatus = clean.take(96),
+                                    entries = st.entries.map { e ->
+                                        if (e is TermEntry.ToolBlock && e.id == toolId) e.copy(rawOutput = preview) else e
+                                    }
+                                )
+                            }
+                        }
+                    }
+                )
+                runCatching { scriptFile.delete() }
+                val duration = System.currentTimeMillis() - startMs
+                val ok = res.exitCode == 0
+                val nextDiag = AndroidLinuxEnv.inspect(getApplication(), distro)
+                rebuildLaunchPlan(diag = nextDiag)
+
+                _state.update {
+                    it.copy(
+                        rootfsBusy = false,
+                        rootfsStatus = if (ok) "paquetes dev instalados en ${distro.key}" else "falló instalación (${res.exitCode})"
+                    )
+                }
+                updateToolBlock(toolId, ok, if (ok) "✔ ok" else "✖ ${res.exitCode}", res.output, "", duration)
+                if (ok) {
+                    PiSoundSynth.chime()
+                    showToast("paquetes dev instalados en ${distro.label}", "✔")
+                } else {
+                    PiSoundSynth.err()
+                    showToast("error instalando paquetes (código ${res.exitCode})", "⚠", isWarning = true)
+                }
+            } catch (t: Throwable) {
+                val duration = System.currentTimeMillis() - startMs
+                _state.update { it.copy(rootfsBusy = false, rootfsStatus = "error: ${t.message}") }
+                updateToolBlock(toolId, false, "✖ error", t.message ?: "error desconocido", "", duration)
+                PiSoundSynth.err()
+                showToast("error instalando paquetes: ${t.message}", "⚠", isWarning = true)
+            } finally {
+                syncBgServiceIdle()
+            }
         }
     }
 

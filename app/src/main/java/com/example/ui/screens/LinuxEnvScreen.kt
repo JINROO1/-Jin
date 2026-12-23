@@ -327,7 +327,7 @@ fun LinuxEnvScreen(
                             bg = palette.pri.copy(alpha = 0.12f),
                             border = palette.priDim,
                             tag = "env_bootstrap_pkgs",
-                            onClick = onBootstrapPackages
+                            onClick = { if (!state.rootfsBusy) onBootstrapPackages() }
                         )
                         PiActionChip(
                             label = "⌫ borrar rootfs",

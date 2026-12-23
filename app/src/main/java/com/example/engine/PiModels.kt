@@ -99,7 +99,8 @@ data class LinuxEnvDiagnostics(
     val rustSoLoaded: Boolean,
     val prootBinaryPresent: Boolean,
     val loaderBinaryPresent: Boolean,
-    val rootfsInstalled: Boolean
+    val rootfsInstalled: Boolean,
+    val suPath: String? = null
 )
 
 @Immutable

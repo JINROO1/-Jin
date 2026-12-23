@@ -477,4 +477,18 @@ class PiRobolectricTest {
         assertFalse(vm2.state.value.extensions.first { it.id == PiBansosExtension.EXTENSION_ID }.enabled)
         extStore.deleteExtension(PiBansosExtension.EXTENSION_ID)
     }
+
+    @Test
+    fun viewModel_bootstrapRootfsPackages_handlesNonInstalledRootfsGracefully() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        com.example.engine.LinuxDistro.entries.forEach { d ->
+            File(app.filesDir, "rootfs/${d.key}").deleteRecursively()
+        }
+        val vm = PiViewModel(app)
+        assertFalse(vm.state.value.envDiagnostics?.rootfsInstalled == true)
+
+        vm.bootstrapRootfsPackages()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(vm.state.value.rootfsBusy)
+    }
 }

@@ -159,17 +159,30 @@ object RootfsInstaller {
 
     fun bootstrapPackagesCommand(distro: LinuxDistro): String = when (distro) {
         LinuxDistro.ALPINE_321 -> """
+            echo "[1/4] Verificando bloqueos de apk..."
             for p in /proc/[0-9]*/comm; do [ -r "${'$'}p" ] || continue; case "${'$'}(cat "${'$'}p" 2>/dev/null || true)" in apk) pid=${'$'}{p#/proc/}; kill -KILL "${'$'}{pid%/comm}" 2>/dev/null || true ;; esac; done
             rm -f /lib/apk/db/lock /var/cache/apk/*.lock 2>/dev/null || true
-            apk update && (apk fix 2>/dev/null || true) && apk add --no-cache git curl bash python3 py3-pip nodejs npm build-base
+            echo "[2/4] Actualizando catálogos Alpine..."
+            apk update && (apk fix 2>/dev/null || true)
+            echo "[3/4] Instalando git, curl, bash, python3, nodejs, npm y herramientas de compilación..."
+            apk add --no-cache git curl bash python3 py3-pip nodejs npm build-base
+            echo "[4/4] Verificando herramientas instaladas..."
+            echo "✔ git: ${'$'}(git --version 2>/dev/null || echo no) · node: ${'$'}(node -v 2>/dev/null || echo no) · python: ${'$'}(python3 --version 2>/dev/null || echo no)"
         """.trimIndent()
         LinuxDistro.DEBIAN_BOOKWORM, LinuxDistro.DEBIAN_12 -> """
+            echo "[1/4] Configurando sandbox y limpiando bloqueos de apt/dpkg..."
             mkdir -p /etc/apt/apt.conf.d /var/lib/apt/lists/partial /var/cache/apt/archives/partial /tmp
             printf 'APT::Sandbox::User "root";\nDPkg::Lock::Timeout "60";\nAcquire::Retries "3";\n' > /etc/apt/apt.conf.d/99pi-proot
             for p in /proc/[0-9]*/comm; do [ -r "${'$'}p" ] || continue; case "${'$'}(cat "${'$'}p" 2>/dev/null || true)" in apt-get|apt|dpkg|dpkg-deb) pid=${'$'}{p#/proc/}; kill -KILL "${'$'}{pid%/comm}" 2>/dev/null || true ;; esac; done
             rm -f /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock
             dpkg --configure -a --force-confdef --force-confold 2>/dev/null || true
-            export DEBIAN_FRONTEND=noninteractive && apt-get -o APT::Sandbox::User=root -o DPkg::Lock::Timeout=60 update && apt-get -o APT::Sandbox::User=root -o DPkg::Lock::Timeout=60 install -y --no-install-recommends git curl ca-certificates python3 python3-pip nodejs npm build-essential
+            echo "[2/4] Actualizando listas de paquetes (${distro.key})..."
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get -o APT::Sandbox::User=root -o DPkg::Lock::Timeout=60 update
+            echo "[3/4] Instalando git, curl, ca-certificates, python3, nodejs, npm y build-essential..."
+            apt-get -o APT::Sandbox::User=root -o DPkg::Lock::Timeout=60 install -y --no-install-recommends git curl ca-certificates python3 python3-pip nodejs npm build-essential
+            echo "[4/4] Verificando herramientas instaladas..."
+            echo "✔ git: ${'$'}(git --version 2>/dev/null || echo no) · node: ${'$'}(node -v 2>/dev/null || echo no) · python: ${'$'}(python3 --version 2>/dev/null || echo no)"
         """.trimIndent()
     }
 
