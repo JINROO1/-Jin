@@ -146,8 +146,27 @@ object PiBansosExtension {
         LinuxDistro.DEBIAN_BOOKWORM -> """
             set -e
             export DEBIAN_FRONTEND=noninteractive
-            echo "[1/4] Instalando curl, ca-certificates, gnupg y git (Ubuntu/Debian)..."
-            apt-get update && apt-get install -y --no-install-recommends curl ca-certificates gnupg git bash
+            echo "[1/4] Preparando APT en PRoot y limpiando bloqueos previos..."
+            mkdir -p /etc/apt/apt.conf.d /var/lib/apt/lists/partial /var/cache/apt/archives/partial /tmp
+            printf 'APT::Sandbox::User "root";\nDPkg::Lock::Timeout "60";\nAcquire::Retries "3";\n' > /etc/apt/apt.conf.d/99pi-proot
+            for p in /proc/[0-9]*/comm; do
+              [ -r "${'$'}p" ] || continue
+              cname=${'$'}(cat "${'$'}p" 2>/dev/null || true)
+              case "${'$'}cname" in
+                apt-get|apt|dpkg|dpkg-deb)
+                  pid=${'$'}{p#/proc/}; pid=${'$'}{pid%/comm}
+                  echo "[apt] deteniendo proceso huérfano ${'$'}cname (${'$'}pid)..."
+                  kill -TERM "${'$'}pid" 2>/dev/null || true
+                  sleep 1
+                  kill -KILL "${'$'}pid" 2>/dev/null || true
+                  ;;
+              esac
+            done
+            rm -f /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock
+            dpkg --configure -a --force-confdef --force-confold 2>/dev/null || true
+            echo "[1/4] Instalando curl, ca-certificates, gnupg, git y xz (Ubuntu/Debian)..."
+            apt-get -o APT::Sandbox::User=root -o DPkg::Lock::Timeout=60 update
+            apt-get -o APT::Sandbox::User=root -o DPkg::Lock::Timeout=60 install -y --no-install-recommends curl ca-certificates gnupg git bash xz-utils
             NEED_NODE22=1
             if command -v node >/dev/null 2>&1; then
               NODE_MAJ=${'$'}(node -p "parseInt(process.versions.node.split('.')[0], 10)" 2>/dev/null || echo 0)
@@ -157,9 +176,24 @@ object PiBansosExtension {
               fi
             fi
             if [ "${'$'}NEED_NODE22" = "1" ]; then
-              echo "[2/4] Configurando repositorio Node.js 22.x (NodeSource)..."
-              curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-              apt-get install -y --no-install-recommends nodejs
+              echo "[2/4] Instalando Node.js 22.x (NodeSource / binario oficial)..."
+              apt-get -o APT::Sandbox::User=root -o DPkg::Lock::Timeout=60 remove -y npm nodejs libnode-dev 2>/dev/null || true
+              if curl -fsSL https://deb.nodesource.com/setup_22.x | bash -; then
+                apt-get -o APT::Sandbox::User=root -o DPkg::Lock::Timeout=60 install -y --no-install-recommends nodejs || true
+              fi
+              NODE_MAJ=${'$'}(node -p "parseInt(process.versions.node.split('.')[0], 10)" 2>/dev/null || echo 0)
+              if [ "${'$'}NODE_MAJ" -lt 22 ]; then
+                UNAME_M=${'$'}(uname -m)
+                case "${'$'}UNAME_M" in
+                  aarch64|arm64) NARCH="arm64" ;;
+                  x86_64|amd64) NARCH="x64" ;;
+                  *) NARCH="arm64" ;;
+                esac
+                echo "[2/4] Descargando binario oficial Node.js v22.14.0 (${'$'}NARCH)..."
+                curl -fsSL "https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-${'$'}NARCH.tar.xz" -o /tmp/node22.tar.xz
+                tar -xJf /tmp/node22.tar.xz -C /usr/local --strip-components=1
+                rm -f /tmp/node22.tar.xz
+              fi
             fi
             NODE_MAJ=${'$'}(node -p "parseInt(process.versions.node.split('.')[0], 10)" 2>/dev/null || echo 0)
             echo "[node] ${'$'}(node -v 2>/dev/null || echo no-node)"

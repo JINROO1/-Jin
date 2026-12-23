@@ -274,6 +274,8 @@ object AndroidLinuxEnv {
             }
             val finished = proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)
             if (!finished) {
+                proc.destroy()
+                proc.waitFor(250, TimeUnit.MILLISECONDS)
                 proc.destroyForcibly()
             }
             readerThread.join(1000)

@@ -147,8 +147,14 @@ object RootfsInstaller {
     fun bootstrapPackagesCommand(distro: LinuxDistro): String = when (distro) {
         LinuxDistro.ALPINE_321 ->
             "apk update && apk add --no-cache git curl bash python3 py3-pip nodejs npm build-base"
-        LinuxDistro.DEBIAN_BOOKWORM ->
-            "export DEBIAN_FRONTEND=noninteractive && apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates python3 python3-pip nodejs npm build-essential"
+        LinuxDistro.DEBIAN_BOOKWORM -> """
+            mkdir -p /etc/apt/apt.conf.d /var/lib/apt/lists/partial /var/cache/apt/archives/partial /tmp
+            printf 'APT::Sandbox::User "root";\nDPkg::Lock::Timeout "60";\nAcquire::Retries "3";\n' > /etc/apt/apt.conf.d/99pi-proot
+            for p in /proc/[0-9]*/comm; do [ -r "${'$'}p" ] || continue; case "${'$'}(cat "${'$'}p" 2>/dev/null || true)" in apt-get|apt|dpkg|dpkg-deb) pid=${'$'}{p#/proc/}; kill -KILL "${'$'}{pid%/comm}" 2>/dev/null || true ;; esac; done
+            rm -f /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock
+            dpkg --configure -a --force-confdef --force-confold 2>/dev/null || true
+            export DEBIAN_FRONTEND=noninteractive && apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates python3 python3-pip nodejs npm build-essential
+        """.trimIndent()
     }
 
     suspend fun installFromUri(

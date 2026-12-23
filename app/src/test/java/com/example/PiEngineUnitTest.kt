@@ -279,8 +279,12 @@ class PiEngineUnitTest {
         assertTrue(alpineCmd.contains("NODE_MAJ"))
 
         val ubuntuCmd = com.example.engine.PiBansosExtension.dependencyInstallCommand(com.example.engine.LinuxDistro.DEBIAN_BOOKWORM)
-        assertTrue(ubuntuCmd.contains("apt-get install"))
+        assertTrue(ubuntuCmd.contains("APT::Sandbox::User"))
+        assertTrue(ubuntuCmd.contains("lock-frontend"))
+        assertTrue(ubuntuCmd.contains("dpkg --configure -a"))
+        assertTrue(ubuntuCmd.contains("apt-get"))
         assertTrue(ubuntuCmd.contains("setup_22.x"))
+        assertTrue(ubuntuCmd.contains("nodejs.org/dist"))
         assertTrue(ubuntuCmd.contains("npm install -g"))
         assertTrue(ubuntuCmd.contains("bansos-router"))
     }

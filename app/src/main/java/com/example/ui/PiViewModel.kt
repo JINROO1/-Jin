@@ -1329,7 +1329,7 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         val cmd = RootfsInstaller.bootstrapPackagesCommand(_state.value.distro)
         selectTab(PiTab.TERMINAL)
         viewModelScope.launch {
-            runShellCommand(cmd, inRootfs = true)
+            runShellCommand(cmd, inRootfs = true, timeoutSeconds = 240L)
             val nextDiag = AndroidLinuxEnv.inspect(getApplication(), _state.value.distro)
             rebuildLaunchPlan(diag = nextDiag)
         }
@@ -1920,7 +1920,11 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         appendEntry(TermEntry.ToolBlock(uid(), ToolKind.READ, "◫", name, detail, if (ok) "✔ ok" else "✖ error", if (ok) BadgeKind.OK else BadgeKind.ERR, "0.01s", rawOutput = out, copyPayload = out, isOpen = true))
     }
 
-    private suspend fun runShellCommand(command: String, inRootfs: Boolean) {
+    private suspend fun runShellCommand(
+        command: String,
+        inRootfs: Boolean,
+        timeoutSeconds: Long = if (inRootfs) 60L else 15L
+    ) {
         val diag = _state.value.envDiagnostics ?: return
         if (inRootfs && !diag.rootfsInstalled) {
             appendEntry(TermEntry.SysMsg(uid(), "rootfs no instalado todavía — ve a «entorno» e instala Alpine o Ubuntu", isError = true))
@@ -1934,7 +1938,11 @@ class PiViewModel(application: Application) : AndroidViewModel(application) {
         val toolId = uid()
         appendEntry(TermEntry.ToolBlock(toolId, ToolKind.BASH, "$", if (inRootfs) "linux" else "sh", command, "running", BadgeKind.RUN, rawOutput = "ejecutando…", isOpen = true))
         val res = if (inRootfs && _state.value.launchPlan != null) {
-            AndroidLinuxEnv.executeInRootfs(_state.value.launchPlan!!, "cd '${diag.workspaceDir.replace("'", "'\"'\"'")}' 2>/dev/null || true; $command")
+            AndroidLinuxEnv.executeInRootfs(
+                plan = _state.value.launchPlan!!,
+                command = "cd '${diag.workspaceDir.replace("'", "'\"'\"'")}' 2>/dev/null || true; $command",
+                timeoutSeconds = timeoutSeconds
+            )
         } else {
             AndroidLinuxEnv.executeShell(command, diag.workspaceDir)
         }
